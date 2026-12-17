@@ -72,7 +72,7 @@
         <span style="font-family: var(--font-mono); font-weight: 700; color: var(--gold); font-size: 1.05rem; border: 1.5px solid var(--gold); padding: 2px 8px; border-radius: 4px;">CORRECTIONS</span>
         <div>
           <strong style="color: var(--ink); font-size: 0.95rem;">Attendance Corrections &amp; Review Tracking</strong>
-          <div style="color: var(--ink-soft); font-size: 0.84rem;">Notice an incorrect mark or missing session? Attendance corrections must be reported on the same day (today's classes only).</div>
+          <div style="color: var(--ink-soft); font-size: 0.84rem;">Notice an incorrect mark or missing session? Attendance correction requests must be submitted within {{ correction_window_days }} calendar day{{ correction_window_days|pluralize }} of the class date.</div>
         </div>
       </div>
       <a href="{% url 'my_correction_requests' %}" class="btn btn-sm btn-ghost" style="text-decoration: none; padding: 6px 12px; font-size: 0.82rem;">My Requests History &rarr;</a>
@@ -111,13 +111,13 @@
                 <td style="text-align:right;">
                   {% if s.pk in active_requests %}
                     <span class="stamp stamp-late" style="font-size:0.75rem;">Request Pending</span>
-                  {% elif s.date == today %}
+                  {% elif s.date >= correction_cutoff_date and s.date <= today %}
                     <button type="button" class="btn btn-sm btn-primary" style="padding: 4px 10px; font-size: 0.78rem;"
                             onclick="openCorrectionModal('{{ s.pk }}', '{{ s.course.code|escapejs }}', '{{ s.session_identifier|escapejs }}', '{{ s.date|date:'Y-m-d' }}', 'Entry missing', '{{ s.course.faculty.get_full_name|default:s.course.faculty.username|escapejs }}')">
                       Request entry
                     </button>
                   {% else %}
-                    <span class="meta" style="font-size: 0.75rem; color: var(--ink-soft);" title="Attendance corrections must be reported on the same day">Window closed</span>
+                    <span class="meta" style="font-size: 0.75rem; color: var(--ink-soft);" title="Attendance correction requests must be submitted within {{ correction_window_days }} calendar day{{ correction_window_days|pluralize }} of the class date">Window closed</span>
                   {% endif %}
                 </td>
               </tr>
@@ -196,7 +196,7 @@
                 <span style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--gold); font-weight: 700; background: #FAF3E3; padding: 2px 6px; border-radius: 3px; border: 1px solid #EADBBA;">
                   Pending
                 </span>
-              {% elif record.date == today %}
+              {% elif record.date >= correction_cutoff_date and record.date <= today %}
                 <button type="button" class="btn btn-sm btn-ghost" style="padding: 3px 8px; font-size: 0.75rem;"
                         title="Request attendance correction for this session"
                         onclick="openCorrectionModal('{{ record.session.pk }}', '{{ record.course.code|escapejs }}', '{{ record.session.session_identifier|default:'Session 1'|escapejs }}', '{{ record.date|date:'Y-m-d' }}', '{{ record.get_status_display|escapejs }}', '{{ record.course.faculty.get_full_name|default:record.course.faculty.username|escapejs }}')">
@@ -270,7 +270,7 @@
         </div>
 
         <p style="margin: 0; font-size: 0.78rem; color: var(--ink-soft); line-height: 1.4;">
-          <strong>Same-Day Request Policy:</strong> Attendance corrections must be reported on the same day (today's classes only). A notification email will be batched and delivered to your instructor.
+          <strong>{{ correction_window_days }}-Day Request Policy:</strong> Attendance correction requests must be submitted within {{ correction_window_days }} calendar day{{ correction_window_days|pluralize }} of the class date. A notification email will be batched and delivered to your instructor.
         </p>
       </div>
 

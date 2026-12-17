@@ -249,10 +249,11 @@ def my_learning(request):
             'total': total,
             'done': done,
             'pct': pct,
+            'remaining': max(0, total - done),
             'voucher': voucher,
         })
 
-    vouchers = LSVoucher.objects.filter(user=request.user).select_related('course').order_by('-issued_at')
+    vouchers = LSVoucher.objects.filter(user=request.user).select_related('course').order_by('-id')
 
     return render(request, 'learnsphere/my_learning.html', {
         'items': items,

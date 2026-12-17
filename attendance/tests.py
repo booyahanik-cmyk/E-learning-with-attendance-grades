@@ -688,8 +688,8 @@ class AttendanceCorrectionSystemTests(CollegeData):
         self.assertEqual(req.requested_status, Attendance.Status.PRESENT)
         self.assertEqual(req.status, AttendanceCorrectionRequest.Status.PENDING)
 
-    def test_request_for_session_outside_7_days_rejected_unless_extended(self):
-        """Confirm same-day-only policy: old classes remain rejected even if an extension exists."""
+    def test_request_older_than_7_days_rejected_even_with_extension(self):
+        """Confirm requests older than ATTENDANCE_CORRECTION_WINDOW_DAYS (7) are rejected."""
         old_date = self.today - timedelta(days=10)
         old_session = ClassSession.objects.create(
             course=self.course,
@@ -712,10 +712,10 @@ class AttendanceCorrectionSystemTests(CollegeData):
             'requested_status': 'P',
             'reason': 'Old class attendance missing',
         }, follow=True)
-        self.assertContains(resp, 'reported on the same day')
+        self.assertContains(resp, 'within 7 calendar days')
         self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=old_session).exists())
 
-        # Admin creates an extension, which must NOT bypass the same-day restriction
+        # Admin extension does not bypass the 7-day policy
         admin = User.objects.create_superuser(username='dean2', password=PASSWORD, role=User.Role.ADMIN)
         AttendanceCorrectionWindowExtension.objects.create(
             student=self.alice,
@@ -731,24 +731,32 @@ class AttendanceCorrectionSystemTests(CollegeData):
             'requested_status': 'P',
             'reason': 'Old class attendance missing with extension',
         }, follow=True)
-        self.assertContains(resp, 'reported on the same day')
+        self.assertContains(resp, 'within 7 calendar days')
         self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=old_session).exists())
 
-    def test_same_day_only_correction_policy_across_dates_and_dashboard(self):
-        yesterday = self.today - timedelta(days=1)
-        older_date = self.today - timedelta(days=5)
+    def test_7_day_correction_policy_boundaries_and_dashboard(self):
+        """
+        Boundary test for 7-calendar-day policy:
+        - Same day (day 0) -> allowed
+        - Day 7 -> allowed
+        - Day 8 -> rejected
+        - Future date -> rejected
+        - Dashboard renders buttons only for eligible sessions
+        """
+        day_7 = self.today - timedelta(days=7)
+        day_8 = self.today - timedelta(days=8)
         future_date = self.today + timedelta(days=1)
 
-        yesterday_session = ClassSession.objects.create(
+        day_7_session = ClassSession.objects.create(
             course=self.course,
-            date=yesterday,
-            session_identifier='Yesterday Lecture',
+            date=day_7,
+            session_identifier='Day 7 Lecture',
             is_published=True,
         )
-        older_session = ClassSession.objects.create(
+        day_8_session = ClassSession.objects.create(
             course=self.course,
-            date=older_date,
-            session_identifier='Older Lecture',
+            date=day_8,
+            session_identifier='Day 8 Lecture',
             is_published=True,
         )
         future_session = ClassSession.objects.create(
@@ -757,18 +765,30 @@ class AttendanceCorrectionSystemTests(CollegeData):
             session_identifier='Future Lecture',
             is_published=True,
         )
+        missing_day_7 = ClassSession.objects.create(
+            course=self.course,
+            date=day_7,
+            session_identifier='Day 7 Missing Lab',
+            is_published=True,
+        )
+        missing_day_8 = ClassSession.objects.create(
+            course=self.course,
+            date=day_8,
+            session_identifier='Day 8 Missing Lab',
+            is_published=True,
+        )
 
         Attendance.objects.create(
             student=self.alice, course=self.course, session=self.session1,
             date=self.today, status=Attendance.Status.ABSENT, marked_by=self.faculty,
         )
         Attendance.objects.create(
-            student=self.alice, course=self.course, session=yesterday_session,
-            date=yesterday, status=Attendance.Status.ABSENT, marked_by=self.faculty,
+            student=self.alice, course=self.course, session=day_7_session,
+            date=day_7, status=Attendance.Status.ABSENT, marked_by=self.faculty,
         )
         Attendance.objects.create(
-            student=self.alice, course=self.course, session=older_session,
-            date=older_date, status=Attendance.Status.ABSENT, marked_by=self.faculty,
+            student=self.alice, course=self.course, session=day_8_session,
+            date=day_8, status=Attendance.Status.ABSENT, marked_by=self.faculty,
         )
         Attendance.objects.create(
             student=self.alice, course=self.course, session=future_session,
@@ -777,31 +797,25 @@ class AttendanceCorrectionSystemTests(CollegeData):
 
         self.client.force_login(self.alice)
 
-        # Student dashboard renders correction button only for today's class
+        # Student dashboard displays 7-day policy and buttons for day 0 & day 7, not day 8 or future
         dash_resp = self.client.get(reverse('student_home'))
         self.assertEqual(dash_resp.status_code, 200)
+        self.assertContains(dash_resp, '7 calendar days')
         self.assertContains(dash_resp, f"openCorrectionModal('{self.session1.pk}'")
-        self.assertNotContains(dash_resp, f"openCorrectionModal('{yesterday_session.pk}'")
-        self.assertNotContains(dash_resp, f"openCorrectionModal('{older_session.pk}'")
+        self.assertContains(dash_resp, f"openCorrectionModal('{day_7_session.pk}'")
+        self.assertContains(dash_resp, f"openCorrectionModal('{missing_day_7.pk}'")
+        self.assertNotContains(dash_resp, f"openCorrectionModal('{day_8_session.pk}'")
+        self.assertNotContains(dash_resp, f"openCorrectionModal('{missing_day_8.pk}'")
         self.assertNotContains(dash_resp, f"openCorrectionModal('{future_session.pk}'")
 
-        # Yesterday's class is rejected
-        resp_yest = self.client.post(reverse('request_correction'), {
-            'session_id': yesterday_session.pk,
+        # Day 8 is rejected
+        resp_day8 = self.client.post(reverse('request_correction'), {
+            'session_id': day_8_session.pk,
             'requested_status': 'P',
-            'reason': 'Yesterday correction',
+            'reason': 'Day 8 correction',
         }, follow=True)
-        self.assertContains(resp_yest, 'reported on the same day')
-        self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=yesterday_session).exists())
-
-        # Older class is rejected
-        resp_old = self.client.post(reverse('request_correction'), {
-            'session_id': older_session.pk,
-            'requested_status': 'P',
-            'reason': 'Older correction',
-        }, follow=True)
-        self.assertContains(resp_old, 'reported on the same day')
-        self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=older_session).exists())
+        self.assertContains(resp_day8, 'within 7 calendar days')
+        self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=day_8_session).exists())
 
         # Future class is rejected
         resp_fut = self.client.post(reverse('request_correction'), {
@@ -809,10 +823,10 @@ class AttendanceCorrectionSystemTests(CollegeData):
             'requested_status': 'P',
             'reason': 'Future correction',
         }, follow=True)
-        self.assertContains(resp_fut, 'reported on the same day')
+        self.assertContains(resp_fut, 'future class dates')
         self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=future_session).exists())
 
-        # Today's class is allowed
+        # Same day (day 0) is allowed
         resp_today = self.client.post(reverse('request_correction'), {
             'session_id': self.session1.pk,
             'requested_status': 'P',
@@ -820,6 +834,124 @@ class AttendanceCorrectionSystemTests(CollegeData):
         }, follow=True)
         self.assertContains(resp_today, 'Correction request submitted')
         self.assertTrue(AttendanceCorrectionRequest.objects.filter(session=self.session1, student=self.alice).exists())
+
+        # Day 7 is allowed, keeps attendance status separate until approved, and logs/emails on approval
+        resp_day7 = self.client.post(reverse('request_correction'), {
+            'session_id': day_7_session.pk,
+            'requested_status': 'L',
+            'reason': 'Arrived late on day 7 class',
+        }, follow=True)
+        self.assertContains(resp_day7, 'Correction request submitted')
+        req7 = AttendanceCorrectionRequest.objects.get(session=day_7_session, student=self.alice)
+        self.assertEqual(req7.status, AttendanceCorrectionRequest.Status.PENDING)
+        att7 = Attendance.objects.get(session=day_7_session, student=self.alice)
+        self.assertEqual(att7.status, Attendance.Status.ABSENT)
+
+        # Faculty approves day 7 request -> updates attendance, creates audit log, sends notification
+        self.alice.email = 'alice@college.edu'
+        self.alice.save(update_fields=['email'])
+        self.client.force_login(self.faculty)
+        mail.outbox.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            app_resp = self.client.post(reverse('approve_correction_request', args=[req7.pk]), follow=True)
+        self.assertContains(app_resp, 'Approved: Updated attendance')
+        req7.refresh_from_db()
+        att7.refresh_from_db()
+        self.assertEqual(req7.status, AttendanceCorrectionRequest.Status.APPROVED)
+        self.assertEqual(att7.status, Attendance.Status.LATE)
+        self.assertTrue(AttendanceAuditLog.objects.filter(correction_request=req7, new_status=Attendance.Status.LATE).exists())
+        notif7 = StudentNotification.objects.get(correction_request=req7)
+        self.assertEqual(notif7.email_status, StudentNotification.EmailStatus.SENT)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_correction_window_uses_settings_and_kolkata_timezone(self):
+        """
+        Verify ATTENDANCE_CORRECTION_WINDOW_DAYS is read from settings (not hardcoded 7)
+        and Asia/Kolkata calendar date governs midnight boundary edge cases.
+        """
+        from datetime import datetime
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+
+        # 1. Settings override: ATTENDANCE_CORRECTION_WINDOW_DAYS = 3
+        day_3 = self.today - timedelta(days=3)
+        day_4 = self.today - timedelta(days=4)
+        sess_day3 = ClassSession.objects.create(course=self.course, date=day_3, session_identifier='Day 3', is_published=True)
+        sess_day4 = ClassSession.objects.create(course=self.course, date=day_4, session_identifier='Day 4', is_published=True)
+
+        self.client.force_login(self.alice)
+        with self.settings(ATTENDANCE_CORRECTION_WINDOW_DAYS=3):
+            dash = self.client.get(reverse('student_home'))
+            self.assertContains(dash, '3 calendar days')
+
+            r4 = self.client.post(reverse('request_correction'), {
+                'session_id': sess_day4.pk,
+                'requested_status': 'P',
+                'reason': 'Day 4 under 3-day policy',
+            }, follow=True)
+            self.assertContains(r4, 'within 3 calendar days')
+            self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=sess_day4).exists())
+
+            r3 = self.client.post(reverse('request_correction'), {
+                'session_id': sess_day3.pk,
+                'requested_status': 'P',
+                'reason': 'Day 3 under 3-day policy',
+            }, follow=True)
+            self.assertContains(r3, 'Correction request submitted')
+            self.assertTrue(AttendanceCorrectionRequest.objects.filter(session=sess_day3).exists())
+
+        # 2. Asia/Kolkata midnight boundary: 2026-12-17 20:00 UTC == 2026-12-18 01:30 IST
+        utc_instant = datetime(2026, 12, 17, 20, 0, 0, tzinfo=ZoneInfo('UTC'))
+        ist_today = utc_instant.astimezone(ZoneInfo('Asia/Kolkata')).date()  # 2026-12-18
+        ist_day7 = ist_today - timedelta(days=7)   # 2026-12-11
+        ist_day8 = ist_today - timedelta(days=8)   # 2026-12-10 (7 days in UTC, 8 days in IST!)
+        ist_future = ist_today + timedelta(days=1) # 2026-12-19
+
+        sess_ist_today = ClassSession.objects.create(course=self.course, date=ist_today, session_identifier='IST Today', is_published=True)
+        sess_ist_day7 = ClassSession.objects.create(course=self.course, date=ist_day7, session_identifier='IST Day 7', is_published=True)
+        sess_ist_day8 = ClassSession.objects.create(course=self.course, date=ist_day8, session_identifier='IST Day 8', is_published=True)
+        sess_ist_fut = ClassSession.objects.create(course=self.course, date=ist_future, session_identifier='IST Future', is_published=True)
+
+        def fake_localdate(value=None, timezone=None):
+            tz = timezone or ZoneInfo('Asia/Kolkata')
+            return utc_instant.astimezone(tz).date()
+
+        with patch('attendance.views.timezone.localdate', side_effect=fake_localdate):
+            # 2026-12-10 is 8 days ago in Asia/Kolkata (must be rejected even though 7 days in UTC)
+            res_8 = self.client.post(reverse('request_correction'), {
+                'session_id': sess_ist_day8.pk,
+                'requested_status': 'P',
+                'reason': 'IST day 8',
+            }, follow=True)
+            self.assertContains(res_8, 'within 7 calendar days')
+            self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=sess_ist_day8).exists())
+
+            # 2026-12-19 is future in Asia/Kolkata
+            res_fut = self.client.post(reverse('request_correction'), {
+                'session_id': sess_ist_fut.pk,
+                'requested_status': 'P',
+                'reason': 'IST future',
+            }, follow=True)
+            self.assertContains(res_fut, 'future class dates')
+            self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=sess_ist_fut).exists())
+
+            # 2026-12-11 is day 7 in Asia/Kolkata -> accepted
+            res_7 = self.client.post(reverse('request_correction'), {
+                'session_id': sess_ist_day7.pk,
+                'requested_status': 'P',
+                'reason': 'IST day 7',
+            }, follow=True)
+            self.assertContains(res_7, 'Correction request submitted')
+            self.assertTrue(AttendanceCorrectionRequest.objects.filter(session=sess_ist_day7).exists())
+
+            # 2026-12-18 is today in Asia/Kolkata (even though tomorrow in UTC) -> accepted
+            res_0 = self.client.post(reverse('request_correction'), {
+                'session_id': sess_ist_today.pk,
+                'requested_status': 'P',
+                'reason': 'IST today',
+            }, follow=True)
+            self.assertContains(res_0, 'Correction request submitted')
+            self.assertTrue(AttendanceCorrectionRequest.objects.filter(session=sess_ist_today).exists())
 
     def test_duplicate_pending_request_and_rate_limiting(self):
         self.client.force_login(self.alice)

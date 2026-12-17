@@ -7,6 +7,7 @@ __pycache__/
 !.env.example
 *.sqlite3
 *.zip
+*.lock
 **/.claude/settings.local.json
 **/.claude/launch.json
 .vscode/

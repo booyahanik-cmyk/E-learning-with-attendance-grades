@@ -58,7 +58,8 @@
         </div>
 
         <div style="display: flex; flex-direction: column; gap: 20px;">
-          {% for course, stats in items %}
+          {% for item in items %}
+            {% with course=item.course %}
             <div class="card" style="padding: 24px 28px; background: var(--card); border: 1px solid var(--rule); border-radius: 4px; box-shadow: var(--shadow-card); transition: transform 0.15s ease;">
               <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 14px; gap: 16px; flex-wrap: wrap;">
                 <div>
@@ -74,35 +75,36 @@
                 </div>
 
                 <div style="text-align: right;">
-                <div class="mono" {% if stats %}style="font-size: 1.4rem; font-weight: 700; color: {% if stats.2 == 100 %}var(--present){% else %}var(--navy){% endif %};"{% endif %}>
-                    {{ stats.2 }}%
+                  <div class="mono" style="font-size: 1.4rem; font-weight: 700; color: {% if item.pct == 100 %}var(--present){% else %}var(--navy){% endif %};">
+                    {{ item.pct }}%
                   </div>
                   <div style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--ink-soft);">
-                    {{ stats.1 }} / {{ stats.0 }} lectures
+                    {{ item.done }} / {{ item.total }} lectures
                   </div>
                 </div>
               </div>
 
               <!-- Progress bar -->
               <div class="ls-progress-track" style="margin-bottom: 16px;">
-                <div class="ls-progress-fill" {% if stats %}style="width: {{ stats.2 }}%; background: {% if stats.2 == 100 %}var(--present){% else %}var(--gold){% endif %};"{% endif %}></div>
+                <div class="ls-progress-fill" style="width: {{ item.pct }}%; background: {% if item.pct == 100 %}var(--present){% else %}var(--gold){% endif %};"></div>
               </div>
 
               <!-- Action Bar -->
               <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px dashed var(--rule); padding-top: 14px;">
                 <span style="font-size: 0.84rem; color: var(--ink-soft);">
-                  {% if stats.2 == 100 %}
+                  {% if item.total > 0 and item.pct == 100 %}
                     <span style="color: var(--present); font-weight: 600;">✓ Course Completed</span>
                   {% else %}
-                    <span>{{ stats.0|add:"-"|add:stats.1 }} lectures remaining</span>
+                    <span>{{ item.remaining }} lecture{{ item.remaining|pluralize }} remaining</span>
                   {% endif %}
                 </span>
 
                 <a href="{% url 'ls_course_detail' course.id %}" class="btn btn-primary btn-sm">
-                  {% if stats.2 == 100 %}Review Lectures{% else %}Resume Learning &rarr;{% endif %}
+                  {% if item.total > 0 and item.pct == 100 %}Review Lectures{% else %}Resume Learning &rarr;{% endif %}
                 </a>
               </div>
             </div>
+            {% endwith %}
           {% empty %}
             <div class="card panel" style="padding: 48px; text-align: center; border: 1px dashed var(--rule); background: var(--card);">
               <h3 style="color: var(--navy); margin-bottom: 8px;">No Enrollments Found</h3>
@@ -141,7 +143,7 @@
                   For: <em>{{ voucher.course.title|truncatechars:32 }}</em>
                 </div>
 
-                <div class="ls-voucher-code-box" onclick="copyVoucherCode('{{ voucher.code }}')" title="Click to copy promo code">
+                <div class="ls-voucher-code-box" onclick="copyVoucherCode('{{ voucher.code|escapejs }}')" title="Click to copy promo code">
                   <span>{{ voucher.code }}</span>
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>

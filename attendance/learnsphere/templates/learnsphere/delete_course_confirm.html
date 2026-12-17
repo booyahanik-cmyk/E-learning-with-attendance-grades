@@ -1,0 +1,63 @@
+{% extends 'attendance/base.html' %}
+{% load static %}
+
+{% block title %}Confirm Course Deletion — LearnSphere{% endblock %}
+
+{% block body %}
+<main class="page">
+  <div class="container" style="max-width: 720px;">
+
+    <!-- Breadcrumb -->
+    <div style="margin-bottom: 20px;">
+      <a href="{% url 'ls_course_detail' course.id %}" style="display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 0.84rem; color: var(--navy); text-decoration: none; font-weight: 600;">
+        &larr; Back to Course
+      </a>
+    </div>
+
+    <!-- Page Header -->
+    <div class="page-head">
+      <div>
+        <span class="eyebrow">Faculty Control · Permanent Removal</span>
+        <h1>Delete Course</h1>
+        <p>Confirm permanent deletion of this LearnSphere course module and all associated lectures.</p>
+      </div>
+      <div class="stamp-wrapper">
+        <span class="rubber-stamp" style="color: var(--absent);">DELETE</span>
+      </div>
+    </div>
+
+    <section class="card panel" style="padding: 32px; background: var(--card); border: 1px solid var(--rule); border-left: 4px solid var(--absent); border-radius: 4px; box-shadow: var(--shadow-card);">
+      <div style="margin-bottom: 20px;">
+        <span class="ls-category-tag" style="margin-bottom: 10px; display: inline-block;">{{ course.category }}</span>
+        <h2 style="font-family: var(--font-display); font-size: 1.55rem; color: var(--navy); margin: 0 0 8px 0;">
+          {{ course.title }}
+        </h2>
+        {% if course.description %}
+          <p style="margin: 0; color: var(--ink-soft); font-size: 0.94rem; line-height: 1.5;">
+            {{ course.description }}
+          </p>
+        {% endif %}
+      </div>
+
+      <div style="background: var(--paper-2, #FAF8F3); border: 1px solid var(--rule); border-radius: 4px; padding: 14px 18px; margin-bottom: 22px; display: flex; gap: 24px; flex-wrap: wrap; font-family: var(--font-mono); font-size: 0.84rem; color: var(--ink);">
+        <span>Lectures: <strong>{{ course.lesson_count }}</strong></span>
+        <span>Enrollments: <strong>{{ course.enrolled_count }}</strong></span>
+        <span>Status: <strong>{% if course.is_published %}Published{% else %}Draft{% endif %}</strong></span>
+      </div>
+
+      <div style="background: #FDE8E8; border: 1px solid #F8B4B4; border-radius: 4px; padding: 12px 16px; margin-bottom: 24px; color: #9B1C1C; font-size: 0.88rem; line-height: 1.5;">
+        <strong>Warning:</strong> This action cannot be undone. Deleting this course permanently removes all lectures, student enrollments, completion records, and earned vouchers linked to it.
+      </div>
+
+      <form method="post" action="{% url 'ls_delete_course' course.id %}" style="display: flex; justify-content: flex-end; gap: 12px; margin: 0;">
+        {% csrf_token %}
+        <a href="{% url 'ls_course_detail' course.id %}" class="btn btn-ghost" style="padding: 10px 22px; text-decoration: none;">Cancel</a>
+        <button type="submit" class="btn btn-primary" style="padding: 10px 26px; background: var(--absent); border-color: var(--absent); color: #FFFFFF;">
+          Confirm Permanent Delete
+        </button>
+      </form>
+    </section>
+
+  </div>
+</main>
+{% endblock %}

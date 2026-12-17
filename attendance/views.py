@@ -75,13 +75,27 @@ def register(request):
     return render(request, 'attendance/newregistration.html', {'form': form})
 
 
+KOLKATA_TZ = ZoneInfo('Asia/Kolkata')
+
+
+def _correction_window_bounds():
+    """Return (today_kolkata, window_days, cutoff_date) using Asia/Kolkata and settings."""
+    today_kolkata = timezone.localdate(timezone=KOLKATA_TZ)
+    try:
+        window_days = max(0, int(getattr(settings, 'ATTENDANCE_CORRECTION_WINDOW_DAYS', 7)))
+    except (TypeError, ValueError):
+        window_days = 7
+    cutoff_date = today_kolkata - timedelta(days=window_days)
+    return today_kolkata, window_days, cutoff_date
+
+
 @role_required(User.Role.STUDENT)
 def student_home(request):
     """The student portal: enrolled courses, attendance records, missing session alerts."""
     records = request.user.attendance_records.select_related('course', 'session')
     enrolled_courses = request.user.courses.all().select_related('faculty')
 
-    today_kolkata = timezone.localdate(timezone=ZoneInfo('Asia/Kolkata'))
+    today_kolkata, window_days, cutoff_date = _correction_window_bounds()
 
     # Detect published sessions for which attendance was not marked for this student
     recorded_session_ids = set(records.values_list('session_id', flat=True))
@@ -113,6 +127,8 @@ def student_home(request):
         'shortfall': stats.SHORTFALL,
         'active_tab': 'attendance',
         'today': today_kolkata,
+        'correction_window_days': window_days,
+        'correction_cutoff_date': cutoff_date,
     })
 
 
@@ -431,12 +447,19 @@ def request_correction(request):
         messages.error(request, "Attendance for this class session is not published yet.")
         return redirect('student_home')
 
-    # Strictly allow requests for today's classes only (Asia/Kolkata timezone)
-    today_kolkata = timezone.localdate(timezone=ZoneInfo('Asia/Kolkata'))
-    if session.date != today_kolkata:
+    # Allow requests within ATTENDANCE_CORRECTION_WINDOW_DAYS calendar days (Asia/Kolkata timezone)
+    today_kolkata, window_days, cutoff_date = _correction_window_bounds()
+    if session.date > today_kolkata:
         messages.error(
             request,
-            "Attendance corrections must be reported on the same day (today's classes only)."
+            "Attendance correction requests cannot be submitted for future class dates."
+        )
+        return redirect('student_home')
+    if session.date < cutoff_date:
+        day_label = "day" if window_days == 1 else "days"
+        messages.error(
+            request,
+            f"Attendance correction requests must be submitted within {window_days} calendar {day_label} of the class date."
         )
         return redirect('student_home')
 
@@ -491,10 +514,12 @@ def my_correction_requests(request):
     ).select_related('course', 'session', 'teacher').order_by('-created_at')
 
     notifications = request.user.notifications.all().order_by('-created_at')[:10]
+    _, window_days, _ = _correction_window_bounds()
 
     return render(request, 'attendance/my_correction_requests.html', {
         'requests': requests_list,
         'notifications': notifications,
+        'correction_window_days': window_days,
         'active_tab': 'corrections',
     })
 

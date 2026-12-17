@@ -155,3 +155,64 @@ class LearnSphereTests(TestCase):
         self.assertTrue(LSVoucher.objects.filter(user=self.student, course=self.pub_course).exists())
         self.assertContains(resp, 'unlocked an exclusive reward voucher')
 
+    def test_my_learning_renders_progress_remaining_and_vouchers(self):
+        """Regression test: my_learning works with LSVoucher(-id), dict items, and remaining counts."""
+        second_course = LSCourse.objects.create(
+            title='Algorithms Track',
+            description='Graph and DP algorithms',
+            category='CS',
+            instructor=self.instructor,
+            is_published=True,
+        )
+        s_l1 = LSLesson.objects.create(course=second_course, title='BFS', content='Intro', position=1)
+        LSLesson.objects.create(course=second_course, title='DFS', content='Intro', position=2)
+        LSEnrollment.objects.create(user=self.student, course=second_course)
+
+        # Complete pub_course (earns voucher) and complete 1/2 lessons in second_course
+        self.client.login(username='STU201', password='password123')
+        for lesson in (self.l1, self.l2, self.l3, self.l4, s_l1):
+            self.client.post(reverse('ls_complete_lesson', kwargs={'lesson_id': lesson.id}))
+
+        resp = self.client.get(reverse('ls_my_learning'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Web Development Mastery')
+        self.assertContains(resp, 'Algorithms Track')
+        self.assertContains(resp, '50%')
+        self.assertContains(resp, '1 / 2 lectures')
+        self.assertContains(resp, '1 lecture remaining')
+        self.assertContains(resp, '4 / 4 lectures')
+        voucher = LSVoucher.objects.get(user=self.student, course=self.pub_course)
+        self.assertContains(resp, voucher.code)
+
+    def test_delete_course_confirmation_page_and_authorization(self):
+        """Regression test: GET delete_course renders confirmation template; enforces author/admin only."""
+        other_faculty = User.objects.create_user(
+            username='INST002',
+            password='password123',
+            role=User.Role.FACULTY,
+            employee_id='INST002',
+        )
+        delete_url = reverse('ls_delete_course', kwargs={'course_id': self.draft_course.id})
+
+        # Student receives 404
+        self.client.login(username='STU201', password='password123')
+        resp_student = self.client.get(delete_url)
+        self.assertEqual(resp_student.status_code, 404)
+
+        # Other faculty cannot delete someone else's course
+        self.client.login(username='INST002', password='password123')
+        resp_other = self.client.post(delete_url, follow=True)
+        self.assertTrue(LSCourse.objects.filter(pk=self.draft_course.id).exists())
+        self.assertContains(resp_other, 'You can only delete courses that you authored')
+
+        # Author faculty sees confirmation template on GET, then deletes on POST
+        self.client.login(username='INST001', password='password123')
+        resp_get = self.client.get(delete_url)
+        self.assertEqual(resp_get.status_code, 200)
+        self.assertTemplateUsed(resp_get, 'learnsphere/delete_course_confirm.html')
+        self.assertContains(resp_get, self.draft_course.title)
+
+        resp_post = self.client.post(delete_url, follow=True)
+        self.assertEqual(resp_post.status_code, 200)
+        self.assertFalse(LSCourse.objects.filter(pk=self.draft_course.id).exists())
+
