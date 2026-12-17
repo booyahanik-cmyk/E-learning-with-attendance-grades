@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: cobra-coaching-anik
+    runtime: python
+    plan: free
+    region: singapore
+    repo: https://github.com/booyahanik-cmyk/E-learning-with-attendance-grades
+    branch: feature/updated-work-upload
+    rootDir: attendance
+    autoDeployTrigger: commit
+    buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput
+    startCommand: python manage.py migrate && gunicorn maind.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DJANGO_DEBUG
+        value: "False"
+      - key: ALLOWED_HOSTS
+        value: cobra-coaching-anik.onrender.com
+      - key: CSRF_TRUSTED_ORIGINS
+        value: https://cobra-coaching-anik.onrender.com
+      - key: SESSION_COOKIE_SECURE
+        value: "True"
+      - key: CSRF_COOKIE_SECURE
+        value: "True"
+      - key: SECURE_SSL_REDIRECT
+        value: "True"
+      - key: USE_X_FORWARDED_PROTO
+        value: "True"
+      - key: SECURE_HSTS_SECONDS
+        value: "3600"
+      - key: APP_BASE_URL
+        value: https://cobra-coaching-anik.onrender.com
+      - key: EMAIL_HOST_PASSWORD
+        sync: false
