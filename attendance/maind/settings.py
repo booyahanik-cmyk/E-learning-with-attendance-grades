@@ -125,6 +125,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -157,28 +158,43 @@ WSGI_APPLICATION = 'maind.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-DB_ENGINE = os.environ.get('DB_ENGINE', 'django.db.backends.mysql')
-DB_NAME = os.environ.get('DB_NAME', 'attendance_db')
-DB_USER = os.environ.get('DB_USER', 'root')
-DB_PASSWORD = os.environ.get('DB_PASSWORD', '')
-DB_HOST = os.environ.get('DB_HOST', '127.0.0.1')
-DB_PORT = os.environ.get('DB_PORT', '3306')
+DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
 
-if not DEBUG and DB_ENGINE == 'django.db.backends.mysql' and not DB_PASSWORD:
-    from django.core.exceptions import ImproperlyConfigured
-    raise ImproperlyConfigured("DB_PASSWORD must be configured for MySQL in production mode.")
-
-DATABASES = {
-    'default': {
-        'ENGINE': DB_ENGINE,
-        'NAME': DB_NAME,
-        'USER': DB_USER,
-        'PASSWORD': DB_PASSWORD,
-        'HOST': DB_HOST,
-        'PORT': DB_PORT,
-        'OPTIONS': {'charset': 'utf8mb4'} if 'mysql' in DB_ENGINE else {},
+if DATABASE_URL:
+    import dj_database_url
+    DATABASES = {
+        'default': dj_database_url.parse(
+            DATABASE_URL,
+            conn_max_age=600,
+            conn_health_checks=True,
+            ssl_require=not DEBUG,
+        )
     }
-}
+else:
+    # Keep MySQL as the local-development default. Production can use DATABASE_URL
+    # (for example, a Neon PostgreSQL connection string) without changing local .env files.
+    DB_ENGINE = os.environ.get('DB_ENGINE', 'django.db.backends.mysql')
+    DB_NAME = os.environ.get('DB_NAME', 'attendance_db')
+    DB_USER = os.environ.get('DB_USER', 'root')
+    DB_PASSWORD = os.environ.get('DB_PASSWORD', '')
+    DB_HOST = os.environ.get('DB_HOST', '127.0.0.1')
+    DB_PORT = os.environ.get('DB_PORT', '3306')
+
+    if not DEBUG and DB_ENGINE == 'django.db.backends.mysql' and not DB_PASSWORD:
+        from django.core.exceptions import ImproperlyConfigured
+        raise ImproperlyConfigured("DB_PASSWORD must be configured for MySQL in production mode.")
+
+    DATABASES = {
+        'default': {
+            'ENGINE': DB_ENGINE,
+            'NAME': DB_NAME,
+            'USER': DB_USER,
+            'PASSWORD': DB_PASSWORD,
+            'HOST': DB_HOST,
+            'PORT': DB_PORT,
+            'OPTIONS': {'charset': 'utf8mb4'} if 'mysql' in DB_ENGINE else {},
+        }
+    }
 
 # Custom User model
 AUTH_USER_MODEL = 'attendance.User'
@@ -233,6 +249,15 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 STATICFILES_DIRS = [
     BASE_DIR / 'static',
 ]
+
+STORAGES = {
+    'default': {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    },
+    'staticfiles': {
+        'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage',
+    },
+}
 
 # Email configuration (SMTP Gmail via environment variables)
 EMAIL_BACKEND = os.environ.get(
