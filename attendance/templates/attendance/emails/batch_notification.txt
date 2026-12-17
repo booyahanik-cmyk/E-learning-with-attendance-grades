@@ -15,7 +15,7 @@ Hello Prof. {{ teacher.get_full_name|default:teacher.username }},
 {% endfor %}
 
 Review and take action on these requests here:
-{{ review_url }}
+{% autoescape off %}{{ review_url }}{% endautoescape %}
 
 Note: This link will expire on {{ expires_at|date:"d M Y, h:i A" }}.
 Opening this link will not modify any attendance until you explicitly confirm.

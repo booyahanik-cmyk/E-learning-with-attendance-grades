@@ -14,7 +14,7 @@ from .models import (
     ClassSession, AttendanceCorrectionBatch, AttendanceCorrectionRequest,
     AttendanceAuditLog, StudentNotification, AttendanceCorrectionWindowExtension
 )
-from .notifications import create_token
+from .notifications import create_token, process_pending_notifications
 
 PASSWORD = 'RegisterBook#2026'
 
@@ -334,6 +334,36 @@ class RegisterTests(CollegeData):
                                     self.marks(day=future), follow=True)
         self.assertContains(response, 'cannot be saved for a future date')
         self.assertFalse(Attendance.objects.exists())
+        self.assertFalse(ClassSession.objects.exists())
+
+    def test_get_register_and_future_add_session_do_not_create_phantom_sessions(self):
+        future = self.today + timedelta(days=2)
+        self.client.get(self.register_url(self.course, self.today))
+        self.client.get(self.register_url(self.course, future))
+        self.assertFalse(ClassSession.objects.exists())
+
+        resp = self.client.post(reverse('attendance_register'), {
+            'action': 'add_session',
+            'course': self.course.pk,
+            'date': future.isoformat(),
+            'new_session_identifier': 'Future Lab',
+        }, follow=True)
+        self.assertContains(resp, 'cannot be added for a future date')
+        self.assertFalse(ClassSession.objects.exists())
+
+    def test_updating_existing_attendance_in_register_creates_audit_log(self):
+        self.client.post(reverse('attendance_register'), self.marks(alice='P', bob='P'))
+        self.assertEqual(AttendanceAuditLog.objects.count(), 0)
+
+        self.client.post(reverse('attendance_register'), self.marks(alice='A', bob='P'))
+        logs = AttendanceAuditLog.objects.all()
+        self.assertEqual(logs.count(), 1)
+        log = logs.first()
+        self.assertEqual(log.student, self.alice)
+        self.assertEqual(log.previous_status, Attendance.Status.PRESENT)
+        self.assertEqual(log.new_status, Attendance.Status.ABSENT)
+        self.assertEqual(log.changed_by, self.faculty)
+        self.assertEqual(log.access_method, 'session')
 
     def test_an_unreadable_date_falls_back_to_today_with_a_message(self):
         response = self.client.get('{}?date=13/13/2026'.format(reverse('attendance_register')))
@@ -659,6 +689,7 @@ class AttendanceCorrectionSystemTests(CollegeData):
         self.assertEqual(req.status, AttendanceCorrectionRequest.Status.PENDING)
 
     def test_request_for_session_outside_7_days_rejected_unless_extended(self):
+        """Confirm same-day-only policy: old classes remain rejected even if an extension exists."""
         old_date = self.today - timedelta(days=10)
         old_session = ClassSession.objects.create(
             course=self.course,
@@ -681,10 +712,10 @@ class AttendanceCorrectionSystemTests(CollegeData):
             'requested_status': 'P',
             'reason': 'Old class attendance missing',
         }, follow=True)
-        self.assertContains(resp, 'The 7-day correction request window')
+        self.assertContains(resp, 'reported on the same day')
         self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=old_session).exists())
 
-        # Admin provides extension
+        # Admin creates an extension, which must NOT bypass the same-day restriction
         admin = User.objects.create_superuser(username='dean2', password=PASSWORD, role=User.Role.ADMIN)
         AttendanceCorrectionWindowExtension.objects.create(
             student=self.alice,
@@ -695,14 +726,100 @@ class AttendanceCorrectionSystemTests(CollegeData):
             reason='Medical certificate provided'
         )
 
-        # Now student submits successfully
         resp = self.client.post(reverse('request_correction'), {
             'session_id': old_session.pk,
             'requested_status': 'P',
-            'reason': 'Old class attendance missing',
+            'reason': 'Old class attendance missing with extension',
         }, follow=True)
-        self.assertContains(resp, 'Correction request submitted')
-        self.assertTrue(AttendanceCorrectionRequest.objects.filter(session=old_session).exists())
+        self.assertContains(resp, 'reported on the same day')
+        self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=old_session).exists())
+
+    def test_same_day_only_correction_policy_across_dates_and_dashboard(self):
+        yesterday = self.today - timedelta(days=1)
+        older_date = self.today - timedelta(days=5)
+        future_date = self.today + timedelta(days=1)
+
+        yesterday_session = ClassSession.objects.create(
+            course=self.course,
+            date=yesterday,
+            session_identifier='Yesterday Lecture',
+            is_published=True,
+        )
+        older_session = ClassSession.objects.create(
+            course=self.course,
+            date=older_date,
+            session_identifier='Older Lecture',
+            is_published=True,
+        )
+        future_session = ClassSession.objects.create(
+            course=self.course,
+            date=future_date,
+            session_identifier='Future Lecture',
+            is_published=True,
+        )
+
+        Attendance.objects.create(
+            student=self.alice, course=self.course, session=self.session1,
+            date=self.today, status=Attendance.Status.ABSENT, marked_by=self.faculty,
+        )
+        Attendance.objects.create(
+            student=self.alice, course=self.course, session=yesterday_session,
+            date=yesterday, status=Attendance.Status.ABSENT, marked_by=self.faculty,
+        )
+        Attendance.objects.create(
+            student=self.alice, course=self.course, session=older_session,
+            date=older_date, status=Attendance.Status.ABSENT, marked_by=self.faculty,
+        )
+        Attendance.objects.create(
+            student=self.alice, course=self.course, session=future_session,
+            date=future_date, status=Attendance.Status.ABSENT, marked_by=self.faculty,
+        )
+
+        self.client.force_login(self.alice)
+
+        # Student dashboard renders correction button only for today's class
+        dash_resp = self.client.get(reverse('student_home'))
+        self.assertEqual(dash_resp.status_code, 200)
+        self.assertContains(dash_resp, f"openCorrectionModal('{self.session1.pk}'")
+        self.assertNotContains(dash_resp, f"openCorrectionModal('{yesterday_session.pk}'")
+        self.assertNotContains(dash_resp, f"openCorrectionModal('{older_session.pk}'")
+        self.assertNotContains(dash_resp, f"openCorrectionModal('{future_session.pk}'")
+
+        # Yesterday's class is rejected
+        resp_yest = self.client.post(reverse('request_correction'), {
+            'session_id': yesterday_session.pk,
+            'requested_status': 'P',
+            'reason': 'Yesterday correction',
+        }, follow=True)
+        self.assertContains(resp_yest, 'reported on the same day')
+        self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=yesterday_session).exists())
+
+        # Older class is rejected
+        resp_old = self.client.post(reverse('request_correction'), {
+            'session_id': older_session.pk,
+            'requested_status': 'P',
+            'reason': 'Older correction',
+        }, follow=True)
+        self.assertContains(resp_old, 'reported on the same day')
+        self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=older_session).exists())
+
+        # Future class is rejected
+        resp_fut = self.client.post(reverse('request_correction'), {
+            'session_id': future_session.pk,
+            'requested_status': 'P',
+            'reason': 'Future correction',
+        }, follow=True)
+        self.assertContains(resp_fut, 'reported on the same day')
+        self.assertFalse(AttendanceCorrectionRequest.objects.filter(session=future_session).exists())
+
+        # Today's class is allowed
+        resp_today = self.client.post(reverse('request_correction'), {
+            'session_id': self.session1.pk,
+            'requested_status': 'P',
+            'reason': 'Today correction',
+        }, follow=True)
+        self.assertContains(resp_today, 'Correction request submitted')
+        self.assertTrue(AttendanceCorrectionRequest.objects.filter(session=self.session1, student=self.alice).exists())
 
     def test_duplicate_pending_request_and_rate_limiting(self):
         self.client.force_login(self.alice)
@@ -774,7 +891,8 @@ class AttendanceCorrectionSystemTests(CollegeData):
         email = mail.outbox[0]
         self.assertIn('2 students requested attendance corrections', email.subject)
         self.assertIn(self.faculty.email, email.to)
-        self.assertIn('/attendance/review/', email.body)
+        self.assertIn(f"{reverse('review_corrections')}?batch={batch.batch_id}&token=", email.body)
+        self.assertNotIn('&amp;', email.body)
 
     def test_token_access_security_and_get_safety(self):
         raw_token, token_hash = create_token()
@@ -964,5 +1082,479 @@ class AttendanceCorrectionSystemTests(CollegeData):
         data = resp.json()
         self.assertEqual(data['student']['full_name'], self.alice.get_full_name())
         self.assertEqual(data['course']['code'], self.course.code)
+
+    def test_email_token_review_attributes_audit_actor_to_course_teacher(self):
+        att_approve = Attendance.objects.create(
+            student=self.alice,
+            course=self.course,
+            session=self.session1,
+            date=self.today,
+            status=Attendance.Status.ABSENT,
+            marked_by=self.faculty,
+        )
+        sess2 = ClassSession.objects.create(
+            course=self.course,
+            date=self.today,
+            session_identifier='Session 2',
+            is_published=True,
+        )
+        att_reject = Attendance.objects.create(
+            student=self.bob,
+            course=self.course,
+            session=sess2,
+            date=self.today,
+            status=Attendance.Status.ABSENT,
+            marked_by=self.faculty,
+        )
+        raw_token, token_hash = create_token()
+        batch = AttendanceCorrectionBatch.objects.create(
+            teacher=self.faculty,
+            token_hash=token_hash,
+            token_expires_at=timezone.now() + timedelta(hours=48),
+            status='sent',
+        )
+        req_app = AttendanceCorrectionRequest.objects.create(
+            student=self.alice,
+            session=self.session1,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Present in class',
+            status=AttendanceCorrectionRequest.Status.PENDING,
+            batch=batch,
+        )
+        req_rej = AttendanceCorrectionRequest.objects.create(
+            student=self.bob,
+            session=sess2,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Present in lab',
+            status=AttendanceCorrectionRequest.Status.PENDING,
+            batch=batch,
+        )
+
+        # Even if an unrelated user is logged in on the same browser, email-token review
+        # must attribute audit and marked_by records to locked_req.teacher.
+        self.client.force_login(self.other_faculty)
+        review_url = reverse('review_corrections') + f'?batch={batch.batch_id}&token={raw_token}'
+        resp = self.client.get(review_url)
+        self.assertEqual(resp.status_code, 200)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(reverse('approve_correction_request', args=[req_app.pk]))
+            self.client.post(reverse('reject_correction_request', args=[req_rej.pk]), {
+                'rejection_reason': 'Not on sheet',
+            })
+
+        att_approve.refresh_from_db()
+        att_reject.refresh_from_db()
+        self.assertEqual(att_approve.marked_by, self.faculty)
+        self.assertEqual(att_reject.marked_by, self.faculty)
+
+        audit_app = AttendanceAuditLog.objects.get(correction_request=req_app)
+        audit_rej = AttendanceAuditLog.objects.get(correction_request=req_rej)
+        self.assertEqual(audit_app.changed_by, self.faculty)
+        self.assertEqual(audit_app.access_method, 'email_token')
+        self.assertEqual(audit_rej.changed_by, self.faculty)
+        self.assertEqual(audit_rej.access_method, 'email_token')
+
+    def test_failed_batch_retry_includes_only_pending_requests_and_handles_empty_batches(self):
+        sess2 = ClassSession.objects.create(
+            course=self.course,
+            date=self.today,
+            session_identifier='Session 2',
+            is_published=True,
+        )
+        # Failed batch with 1 pending + 1 approved + 1 cancelled request
+        _, token_hash_1 = create_token()
+        batch1 = AttendanceCorrectionBatch.objects.create(
+            teacher=self.faculty,
+            token_hash=token_hash_1,
+            token_expires_at=timezone.now() + timedelta(hours=48),
+            status='failed',
+            delivery_attempts=1,
+            email_sent_at=timezone.now() - timedelta(minutes=5),
+            last_error='Temporary SMTP timeout',
+        )
+        AttendanceCorrectionRequest.objects.create(
+            student=self.alice,
+            session=self.session1,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Pending reason only',
+            status=AttendanceCorrectionRequest.Status.PENDING,
+            batch=batch1,
+        )
+        AttendanceCorrectionRequest.objects.create(
+            student=self.bob,
+            session=self.session1,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Already approved reason',
+            status=AttendanceCorrectionRequest.Status.APPROVED,
+            batch=batch1,
+        )
+        AttendanceCorrectionRequest.objects.create(
+            student=self.alice,
+            session=sess2,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.LATE,
+            reason='Cancelled reason',
+            status=AttendanceCorrectionRequest.Status.CANCELLED,
+            batch=batch1,
+        )
+
+        # Failed batch with zero pending requests (empty / all decided)
+        _, token_hash_2 = create_token()
+        batch2 = AttendanceCorrectionBatch.objects.create(
+            teacher=self.faculty,
+            token_hash=token_hash_2,
+            token_expires_at=timezone.now() + timedelta(hours=48),
+            status='failed',
+            delivery_attempts=1,
+            email_sent_at=timezone.now() - timedelta(minutes=5),
+            last_error='Temporary SMTP timeout',
+        )
+        AttendanceCorrectionRequest.objects.create(
+            student=self.bob,
+            session=sess2,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Already rejected reason',
+            status=AttendanceCorrectionRequest.Status.REJECTED,
+            batch=batch2,
+        )
+
+        mail.outbox.clear()
+        results = process_pending_notifications(retry_eligible=True)
+
+        batch1.refresh_from_db()
+        batch2.refresh_from_db()
+        self.assertEqual(batch1.status, 'sent')
+        self.assertEqual(batch2.status, 'cancelled')
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['count'], 1)
+        self.assertIn('Pending reason only', mail.outbox[0].body)
+        self.assertNotIn('Already approved reason', mail.outbox[0].body)
+        self.assertNotIn('Cancelled reason', mail.outbox[0].body)
+        self.assertNotIn('Already rejected reason', mail.outbox[0].body)
+
+    def test_review_panel_xss_escaping_and_safe_dom_rendering(self):
+        """
+        Regression test: malicious HTML/JS in student names, session identifiers,
+        correction reasons, and rejection reasons must be escaped in SSR HTML and
+        never injected via innerHTML in review_panel.html.
+        """
+        xss_name = '<img src=x onerror="window.__xss=1">'
+        xss_session = "<script>alert('sess')</script>"
+        xss_reason = "<script>window.__xssReason=1</script>"
+        xss_rejection = '<svg onload="alert(1)">Rejected</svg>'
+
+        self.alice.first_name = xss_name
+        self.alice.last_name = ''
+        self.alice.save(update_fields=['first_name', 'last_name'])
+
+        xss_sess = ClassSession.objects.create(
+            course=self.course,
+            date=self.today,
+            session_identifier=xss_session,
+            is_published=True,
+        )
+        Attendance.objects.create(
+            student=self.alice,
+            course=self.course,
+            session=xss_sess,
+            date=self.today,
+            status=Attendance.Status.LATE,
+            marked_by=self.faculty,
+        )
+        AttendanceCorrectionRequest.objects.create(
+            student=self.alice,
+            session=xss_sess,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason=xss_reason,
+            rejection_reason=xss_rejection,
+            status=AttendanceCorrectionRequest.Status.REJECTED,
+        )
+
+        self.client.force_login(self.faculty)
+        panel_resp = self.client.get(reverse('faculty_corrections'))
+        self.assertEqual(panel_resp.status_code, 200)
+        html = panel_resp.content.decode('utf-8')
+
+        # Raw executable tags must NEVER appear in rendered HTML
+        self.assertNotIn(xss_name, html)
+        self.assertNotIn(xss_session, html)
+        self.assertNotIn(xss_reason, html)
+        self.assertNotIn(xss_rejection, html)
+
+        # Escaped text must be present in SSR HTML
+        self.assertIn('&lt;script&gt;window.__xssReason=1&lt;/script&gt;', html)
+        self.assertIn('&lt;svg onload=&quot;alert(1)&quot;&gt;Rejected&lt;/svg&gt;', html)
+
+        # Drawer JS must not use innerHTML anywhere
+        self.assertNotIn('.innerHTML', html)
+        self.assertIn('document.createTextNode', html)
+        self.assertIn('node.textContent', html)
+
+        # API JSON endpoint returns structured data cleanly with application/json
+        api_resp = self.client.get(
+            reverse('api_student_attendance_report', args=[self.alice.pk, self.course.pk])
+        )
+        self.assertEqual(api_resp.status_code, 200)
+        self.assertEqual(api_resp['Content-Type'], 'application/json')
+        payload = api_resp.json()
+        self.assertEqual(payload['student']['full_name'], xss_name)
+        self.assertEqual(payload['requests']['history'][0]['reason'], xss_reason)
+        self.assertEqual(payload['requests']['history'][0]['rejection_reason'], xss_rejection)
+
+    def test_request_correction_handles_invalid_session_id_and_redundant_status(self):
+        Attendance.objects.create(
+            student=self.alice,
+            course=self.course,
+            session=self.session1,
+            date=self.today,
+            status=Attendance.Status.PRESENT,
+            marked_by=self.faculty,
+        )
+        self.client.force_login(self.alice)
+
+        # Invalid session_id must not cause a 500 ValueError
+        bad_resp = self.client.post(reverse('request_correction'), {
+            'session_id': 'not-a-number',
+            'requested_status': 'P',
+            'reason': 'Check invalid id',
+        }, follow=True)
+        self.assertEqual(bad_resp.status_code, 200)
+        self.assertContains(bad_resp, 'Invalid class session selected.')
+
+        # Requesting the same status already recorded is rejected cleanly
+        same_resp = self.client.post(reverse('request_correction'), {
+            'session_id': self.session1.pk,
+            'requested_status': 'P',
+            'reason': 'Already marked present',
+        }, follow=True)
+        self.assertEqual(same_resp.status_code, 200)
+        self.assertContains(same_resp, 'already recorded as Present')
+        self.assertFalse(AttendanceCorrectionRequest.objects.exists())
+
+    def test_require_authenticated_review_blocks_existing_token_session(self):
+        raw_token, token_hash = create_token()
+        batch = AttendanceCorrectionBatch.objects.create(
+            teacher=self.faculty,
+            token_hash=token_hash,
+            token_expires_at=timezone.now() + timedelta(hours=48),
+            status='sent',
+        )
+        req = AttendanceCorrectionRequest.objects.create(
+            student=self.alice,
+            session=self.session1,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Present in lecture',
+            status=AttendanceCorrectionRequest.Status.PENDING,
+            batch=batch,
+        )
+
+        # Establish restricted_batch_id session while policy allows token access
+        self.assertEqual(
+            self.client.get(reverse('review_corrections') + f'?batch={batch.batch_id}&token={raw_token}').status_code,
+            200,
+        )
+        # Once REQUIRE_AUTHENTICATED_REVIEW is enabled, anonymous token session must be rejected
+        with self.settings(REQUIRE_AUTHENTICATED_REVIEW=True):
+            resp = self.client.post(reverse('approve_correction_request', args=[req.pk]))
+            self.assertEqual(resp.status_code, 403)
+        req.refresh_from_db()
+        self.assertEqual(req.status, AttendanceCorrectionRequest.Status.PENDING)
+
+    def test_authenticated_inbox_approval_preserves_inbox_redirect_and_ignores_open_redirect(self):
+        _, token_hash = create_token()
+        batch = AttendanceCorrectionBatch.objects.create(
+            teacher=self.faculty,
+            token_hash=token_hash,
+            token_expires_at=timezone.now() + timedelta(hours=48),
+            status='sent',
+        )
+        req = AttendanceCorrectionRequest.objects.create(
+            student=self.alice,
+            session=self.session1,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Present in class',
+            status=AttendanceCorrectionRequest.Status.PENDING,
+            batch=batch,
+        )
+        self.client.force_login(self.faculty)
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.client.post(reverse('approve_correction_request', args=[req.pk]), {
+                'next': 'https://evil.example/phish',
+            })
+        self.assertRedirects(resp, reverse('faculty_corrections'))
+        notif = StudentNotification.objects.get(correction_request=req)
+        self.assertEqual(notif.email_delivery_attempts, 1)
+
+    def test_delivery_attempts_incremented_on_success_and_revoked_batch_not_retried(self):
+        _, revoked_hash = create_token()
+        revoked_batch = AttendanceCorrectionBatch.objects.create(
+            teacher=self.faculty,
+            token_hash=revoked_hash,
+            token_expires_at=timezone.now() + timedelta(hours=48),
+            status='failed',
+            is_revoked=True,
+            delivery_attempts=1,
+            email_sent_at=timezone.now() - timedelta(minutes=10),
+            last_error='Temporary failure',
+        )
+        AttendanceCorrectionRequest.objects.create(
+            student=self.bob,
+            session=self.session1,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Revoked batch request',
+            status=AttendanceCorrectionRequest.Status.PENDING,
+            batch=revoked_batch,
+        )
+        AttendanceCorrectionRequest.objects.create(
+            student=self.alice,
+            session=self.session1,
+            course=self.course,
+            teacher=self.faculty,
+            original_status=Attendance.Status.ABSENT,
+            requested_status=Attendance.Status.PRESENT,
+            reason='Fresh pending request',
+            status=AttendanceCorrectionRequest.Status.PENDING,
+        )
+
+        mail.outbox.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            results = process_pending_notifications(force_now=True, retry_eligible=True)
+
+        revoked_batch.refresh_from_db()
+        self.assertEqual(revoked_batch.status, 'failed')
+        self.assertEqual(revoked_batch.delivery_attempts, 1)
+
+        sent_batch = AttendanceCorrectionBatch.objects.exclude(pk=revoked_batch.pk).get(teacher=self.faculty)
+        self.assertEqual(sent_batch.status, 'sent')
+        self.assertEqual(sent_batch.delivery_attempts, 1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+
+class ProductionSecuritySettingsTests(TestCase):
+    """Verify environment-driven production security settings without mutating workspace .env."""
+
+    def _eval_settings(self, env_overrides):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        for key in (
+            'DJANGO_DEBUG', 'SECRET_KEY', 'ALLOWED_HOSTS', 'CSRF_TRUSTED_ORIGINS',
+            'SESSION_COOKIE_SECURE', 'CSRF_COOKIE_SECURE', 'SECURE_SSL_REDIRECT',
+            'USE_X_FORWARDED_PROTO', 'SECURE_HSTS_SECONDS',
+            'SECURE_HSTS_INCLUDE_SUBDOMAINS', 'SECURE_HSTS_PRELOAD',
+        ):
+            env.pop(key, None)
+        env.update(env_overrides)
+        # Ensure .env files in repo don't override explicit test env (settings.py checks `k not in os.environ`)
+        script = (
+            "import json, os, sys; "
+            "sys.path.insert(0, os.path.abspath('attendance')); "
+            "os.environ['DJANGO_SETTINGS_MODULE'] = 'maind.settings'; "
+            "import django; django.setup(); "
+            "from django.conf import settings; "
+            "print(json.dumps({"
+            "'DEBUG': settings.DEBUG, "
+            "'ALLOWED_HOSTS': settings.ALLOWED_HOSTS, "
+            "'CSRF_TRUSTED_ORIGINS': settings.CSRF_TRUSTED_ORIGINS, "
+            "'SESSION_COOKIE_SECURE': settings.SESSION_COOKIE_SECURE, "
+            "'CSRF_COOKIE_SECURE': settings.CSRF_COOKIE_SECURE, "
+            "'SECURE_SSL_REDIRECT': settings.SECURE_SSL_REDIRECT, "
+            "'SECURE_HSTS_SECONDS': settings.SECURE_HSTS_SECONDS, "
+            "'SECURE_PROXY_SSL_HEADER': settings.SECURE_PROXY_SSL_HEADER"
+            "}))"
+        )
+        return subprocess.run(
+            [sys.executable, '-c', script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_production_rejects_weak_secret_key(self):
+        proc = self._eval_settings({
+            'DJANGO_DEBUG': 'False',
+            'SECRET_KEY': 'django-insecure-weak-test-key',
+            'ALLOWED_HOSTS': 'example.com',
+        })
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('ImproperlyConfigured', proc.stderr)
+
+    def test_production_settings_enable_https_and_secure_cookies(self):
+        import json
+        from django.utils.crypto import get_random_string
+
+        strong_test_key = get_random_string(64)
+        proc = self._eval_settings({
+            'DJANGO_DEBUG': 'False',
+            'SECRET_KEY': strong_test_key,
+            'ALLOWED_HOSTS': 'school.example.com',
+            'CSRF_TRUSTED_ORIGINS': 'https://school.example.com',
+            'DB_PASSWORD': 'test-only-db-password-value',
+        })
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        cfg = json.loads(proc.stdout.strip())
+        self.assertFalse(cfg['DEBUG'])
+        self.assertEqual(cfg['ALLOWED_HOSTS'], ['school.example.com'])
+        self.assertEqual(cfg['CSRF_TRUSTED_ORIGINS'], ['https://school.example.com'])
+        self.assertTrue(cfg['SESSION_COOKIE_SECURE'])
+        self.assertTrue(cfg['CSRF_COOKIE_SECURE'])
+        self.assertTrue(cfg['SECURE_SSL_REDIRECT'])
+        self.assertEqual(cfg['SECURE_HSTS_SECONDS'], 3600)
+        self.assertEqual(cfg['SECURE_PROXY_SSL_HEADER'], ['HTTP_X_FORWARDED_PROTO', 'https'])
+
+    def test_local_dev_does_not_enable_hsts_or_ssl_redirect(self):
+        import json
+        proc = self._eval_settings({
+            'DJANGO_DEBUG': 'True',
+            'SECRET_KEY': '',
+            'ALLOWED_HOSTS': '',
+            'SECURE_HSTS_SECONDS': '',
+            'SECURE_SSL_REDIRECT': '',
+            'SESSION_COOKIE_SECURE': '',
+            'CSRF_COOKIE_SECURE': '',
+        })
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        cfg = json.loads(proc.stdout.strip())
+        self.assertTrue(cfg['DEBUG'])
+        self.assertFalse(cfg['SECURE_SSL_REDIRECT'])
+        self.assertEqual(cfg['SECURE_HSTS_SECONDS'], 0)
+        self.assertFalse(cfg['SESSION_COOKIE_SECURE'])
+        self.assertFalse(cfg['CSRF_COOKIE_SECURE'])
 
 

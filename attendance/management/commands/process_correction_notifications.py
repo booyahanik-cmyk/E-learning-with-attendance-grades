@@ -1,4 +1,3 @@
-import msvcrt
 import os
 import sys
 from pathlib import Path
@@ -9,6 +8,11 @@ from attendance.notifications import (
     process_pending_student_notifications,
     validate_email_configuration,
 )
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 
 class Command(BaseCommand):
@@ -37,13 +41,18 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        # 1. Prevent overlapping workers using a cross-process lock file on Windows
+        # 1. Prevent overlapping workers using a cross-platform cross-process lock file
         lock_file_path = Path(settings.BASE_DIR) / '.notification_processor.lock'
         lock_file = None
         try:
             lock_file = open(lock_file_path, 'a+')
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.name == 'nt':
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (BlockingIOError, OSError):
+            if lock_file:
+                lock_file.close()
             self.stdout.write(
                 self.style.NOTICE("Another notification processor worker is currently active. Exiting to avoid overlap.")
             )
@@ -106,7 +115,10 @@ class Command(BaseCommand):
         finally:
             if lock_file:
                 try:
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    if os.name == 'nt':
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
                     lock_file.close()
                 except Exception:
                     pass

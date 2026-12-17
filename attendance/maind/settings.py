@@ -30,14 +30,27 @@ def _load_env_file(env_path):
                     os.environ[k] = v
 
 
+# attendance/.env is authoritative; root .env provides fallback values only for keys not set there.
 _load_env_file(BASE_DIR / '.env')
 _load_env_file(BASE_DIR.parent / '.env')
 
+def _env_bool(name, default=False):
+    val = os.environ.get(name)
+    if val is None or val.strip() == '':
+        return default
+    return val.strip().lower() in ('true', '1', 'yes')
+
+
+def _env_list(name):
+    raw = os.environ.get(name, '')
+    return [item.strip() for item in raw.split(',') if item.strip()]
+
+
 # Quick-start development settings - unsuitable for production
-DEBUG = os.environ.get('DJANGO_DEBUG', 'True').strip().lower() in ('true', '1', 'yes')
+DEBUG = _env_bool('DJANGO_DEBUG', default=True)
 
 DEV_SECRET_KEY = 'django-insecure-dev-only-change-me-cobra-coaching-academic-platform'
-SECRET_KEY = os.environ.get('SECRET_KEY')
+SECRET_KEY = os.environ.get('SECRET_KEY', '').strip()
 
 if not SECRET_KEY:
     if DEBUG:
@@ -45,16 +58,55 @@ if not SECRET_KEY:
     else:
         from django.core.exceptions import ImproperlyConfigured
         raise ImproperlyConfigured("SECRET_KEY environment variable must be set in production mode.")
+elif not DEBUG and (
+    SECRET_KEY == DEV_SECRET_KEY
+    or SECRET_KEY.startswith('django-insecure-')
+    or len(SECRET_KEY) < 50
+    or len(set(SECRET_KEY)) < 5
+):
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured(
+        "SECRET_KEY must be a strong, unique random value (>= 50 chars, >= 5 unique chars, "
+        "not 'django-insecure-*') when DJANGO_DEBUG=False."
+    )
 
 # ALLOWED_HOSTS configuration
-raw_hosts = os.environ.get('ALLOWED_HOSTS', '')
-if raw_hosts:
-    ALLOWED_HOSTS = [h.strip() for h in raw_hosts.split(',') if h.strip()]
-elif DEBUG:
-    ALLOWED_HOSTS = ['127.0.0.1', 'localhost', 'testserver']
-else:
-    from django.core.exceptions import ImproperlyConfigured
-    raise ImproperlyConfigured("ALLOWED_HOSTS environment variable must be explicitly configured in production.")
+ALLOWED_HOSTS = _env_list('ALLOWED_HOSTS')
+if not ALLOWED_HOSTS:
+    if DEBUG:
+        ALLOWED_HOSTS = ['127.0.0.1', 'localhost', 'testserver']
+    else:
+        from django.core.exceptions import ImproperlyConfigured
+        raise ImproperlyConfigured("ALLOWED_HOSTS environment variable must be explicitly configured in production.")
+
+# HTTPS, Proxy SSL, Cookie, CSRF & HSTS Security (environment-driven; safe defaults for local dev vs production)
+CSRF_TRUSTED_ORIGINS = _env_list('CSRF_TRUSTED_ORIGINS')
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SECURE = _env_bool('SESSION_COOKIE_SECURE', default=(not DEBUG))
+CSRF_COOKIE_SECURE = _env_bool('CSRF_COOKIE_SECURE', default=(not DEBUG))
+SECURE_SSL_REDIRECT = _env_bool('SECURE_SSL_REDIRECT', default=(not DEBUG))
+
+if _env_bool('USE_X_FORWARDED_PROTO', default=(not DEBUG)):
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+_default_hsts_seconds = 0 if DEBUG else 3600
+try:
+    SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', '').strip() or _default_hsts_seconds)
+except ValueError:
+    SECURE_HSTS_SECONDS = _default_hsts_seconds
+
+if DEBUG and os.environ.get('SECURE_HSTS_SECONDS', '').strip() == '':
+    SECURE_HSTS_SECONDS = 0
+
+SECURE_HSTS_INCLUDE_SUBDOMAINS = (
+    _env_bool('SECURE_HSTS_INCLUDE_SUBDOMAINS', default=False) if SECURE_HSTS_SECONDS > 0 else False
+)
+SECURE_HSTS_PRELOAD = (
+    _env_bool('SECURE_HSTS_PRELOAD', default=False) if SECURE_HSTS_SECONDS > 0 else False
+)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'same-origin'
+X_FRAME_OPTIONS = 'DENY'
 
 
 # Application definition

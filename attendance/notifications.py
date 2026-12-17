@@ -70,7 +70,7 @@ def is_batch_eligible_for_retry(batch, max_attempts=MAX_DELIVERY_ATTEMPTS):
     - If previously failed due to missing email, only retry if teacher now has a registered email.
     - Applies exponential backoff based on delivery attempts: min(30, 2 ** (attempts - 1)) minutes.
     """
-    if batch.status != 'failed':
+    if batch.status != 'failed' or batch.is_revoked:
         return False
     if batch.delivery_attempts >= max_attempts:
         return False
@@ -167,10 +167,11 @@ def send_batch_email(batch, raw_token, requests_list, request_obj=None):
     try:
         validate_email_configuration()
         msg.send(fail_silently=False)
+        batch.delivery_attempts += 1
         batch.email_sent_at = timezone.now()
         batch.status = 'sent'
         batch.last_error = ''
-        batch.save(update_fields=['email_sent_at', 'status', 'last_error'])
+        batch.save(update_fields=['delivery_attempts', 'email_sent_at', 'status', 'last_error'])
         return True, ""
     except Exception as exc:
         batch.delivery_attempts += 1
@@ -252,10 +253,11 @@ def send_student_decision_email(student_notification, request_obj=None):
     try:
         validate_email_configuration()
         msg.send(fail_silently=False)
+        student_notification.email_delivery_attempts += 1
         student_notification.email_sent_at = timezone.now()
         student_notification.email_status = StudentNotification.EmailStatus.SENT
         student_notification.email_last_error = ''
-        student_notification.save(update_fields=['email_sent_at', 'email_status', 'email_last_error'])
+        student_notification.save(update_fields=['email_delivery_attempts', 'email_sent_at', 'email_status', 'email_last_error'])
         return True, ""
     except Exception as exc:
         student_notification.email_delivery_attempts += 1
@@ -277,14 +279,26 @@ def process_pending_notifications(force_now=False, request_obj=None, retry_eligi
 
     retry_results = []
     if retry_eligible:
-        failed_batches = AttendanceCorrectionBatch.objects.filter(status='failed').select_related('teacher')
+        failed_batches = AttendanceCorrectionBatch.objects.filter(
+            status='failed', is_revoked=False
+        ).select_related('teacher')
+        expiry_hours = getattr(settings, 'ATTENDANCE_LINK_EXPIRY_HOURS', 48)
         for b in failed_batches:
             if not is_batch_eligible_for_retry(b):
                 continue
-            req_list = list(b.requests.all())
+            req_list = list(
+                b.requests.filter(status=AttendanceCorrectionRequest.Status.PENDING)
+                .select_related('student', 'course', 'session', 'teacher')
+            )
+            if not req_list:
+                b.status = 'cancelled'
+                b.last_error = ''
+                b.save(update_fields=['status', 'last_error'])
+                continue
             raw_token, token_hash = create_token()
             b.token_hash = token_hash
-            b.save(update_fields=['token_hash'])
+            b.token_expires_at = timezone.now() + timedelta(hours=expiry_hours)
+            b.save(update_fields=['token_hash', 'token_expires_at'])
             success, err = send_batch_email(b, raw_token, req_list, request_obj)
             retry_results.append({
                 'teacher': b.teacher.username,

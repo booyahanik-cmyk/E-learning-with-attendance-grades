@@ -226,8 +226,9 @@
 
                   <!-- Approve Form (POST) -->
                   <form method="post" action="{% url 'approve_correction_request' req.pk %}" style="margin: 0;"
-                        onsubmit="return confirm('Confirm updating {{ req.student.roll_number|default:req.student.username }} attendance in {{ req.course.code }} to {{ req.get_requested_status_display }} on {{ req.session.date }}?');">
+                        onsubmit="return confirm('Confirm updating {{ req.student.roll_number|default:req.student.username|escapejs }} attendance in {{ req.course.code|escapejs }} to {{ req.get_requested_status_display|escapejs }} on {{ req.session.date|escapejs }}?');">
                     {% csrf_token %}
+                    <input type="hidden" name="next" value="{{ request.get_full_path }}">
                     <button type="submit" class="btn btn-sm btn-primary" style="padding: 5px 16px; font-size: 0.82rem; background: var(--present); border-color: var(--present);">
                       ✓ Approve ({{ req.get_requested_status_display }})
                     </button>
@@ -262,6 +263,7 @@
     </div>
     <form method="post" id="reject-form" action="" style="margin: 0; display: flex; flex-direction: column; width: 100%; box-sizing: border-box;">
       {% csrf_token %}
+      <input type="hidden" name="next" value="{{ request.get_full_path }}">
       <div class="modal-body" style="background: #FFFFFF; padding: 18px 20px; color: var(--ink); box-sizing: border-box; width: 100%; max-height: calc(85vh - 130px); overflow-y: auto;">
         <p style="margin: 0 0 12px 0; font-size: 0.88rem; color: var(--ink); line-height: 1.5;">
           Rejecting request for <strong id="reject-student-name">—</strong> (<span id="reject-course-code">—</span>).
@@ -305,12 +307,41 @@
 </div>
 
 <script>
+function safeStr(val, fallback = '—') {
+  if (val === null || val === undefined || val === '') return fallback;
+  return String(val);
+}
+
+function safeNum(val, fallback = 0) {
+  return (typeof val === 'number' && Number.isFinite(val)) ? val : fallback;
+}
+
+function el(tag, opts = {}, children = []) {
+  const node = document.createElement(tag);
+  if (opts.className) node.className = opts.className;
+  if (opts.style) node.setAttribute('style', opts.style);
+  if (opts.text !== undefined && opts.text !== null) {
+    node.textContent = String(opts.text);
+  }
+  const list = Array.isArray(children) ? children : [children];
+  for (const child of list) {
+    if (child === null || child === undefined || child === false) continue;
+    if (child instanceof Node) {
+      node.appendChild(child);
+    } else {
+      node.appendChild(document.createTextNode(String(child)));
+    }
+  }
+  return node;
+}
+
 function openRejectModal(reqId, studentName, courseCode) {
   const form = document.getElementById('reject-form');
   const rejectPattern = "{% url 'reject_correction_request' 0 %}";
-  form.action = rejectPattern.replace('/0/', `/${reqId}/`);
-  document.getElementById('reject-student-name').textContent = studentName;
-  document.getElementById('reject-course-code').textContent = courseCode;
+  const safeId = encodeURIComponent(String(reqId));
+  form.action = rejectPattern.replace('/0/', `/${safeId}/`);
+  document.getElementById('reject-student-name').textContent = safeStr(studentName);
+  document.getElementById('reject-course-code').textContent = safeStr(courseCode);
   document.getElementById('reject-reason-input').value = '';
 
   const modal = document.getElementById('reject-modal');
@@ -324,17 +355,63 @@ function closeRejectModal() {
   modal.setAttribute('aria-hidden', 'true');
 }
 
+function buildSessionPills(sessions, pillStyle, emptyText) {
+  if (!Array.isArray(sessions) || sessions.length === 0) {
+    return el('span', { style: 'color:var(--ink-soft); font-size:0.78rem;', text: emptyText });
+  }
+  return el('div', {}, sessions.map(s => {
+    const item = (s && typeof s === 'object') ? s : {};
+    return el('span', {
+      style: pillStyle,
+      text: `${safeStr(item.date)} (${safeStr(item.session)})`
+    });
+  }));
+}
+
+function buildStatTile(label, value, caption, valueColor) {
+  return el('div', {
+    style: 'background: #FAF8F3; border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px;'
+  }, [
+    el('span', {
+      style: 'font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; color: var(--ink-soft); display: block;',
+      text: label
+    }),
+    el('div', {
+      style: `font-size: 1.35rem; font-weight: 700; color: ${valueColor}; margin: 2px 0;`,
+      text: safeNum(value, 0)
+    }),
+    el('span', {
+      style: 'font-size: 0.72rem; color: var(--ink-soft);',
+      text: caption
+    })
+  ]);
+}
+
+function buildCountTile(count, label, bg, border, color) {
+  return el('div', {
+    style: `background: ${bg}; border: 1px solid ${border}; border-radius: 4px; padding: 6px 2px;`
+  }, [
+    el('div', { style: `font-size: 1.1rem; font-weight: 700; color: ${color};`, text: safeNum(count, 0) }),
+    el('span', { style: `font-family: var(--font-mono); font-size: 0.65rem; color: ${color}; text-transform: uppercase;`, text: label })
+  ]);
+}
+
 function openReportDrawer(studentId, courseId) {
   const drawer = document.getElementById('report-drawer');
   const backdrop = document.getElementById('report-drawer-backdrop');
   const drawerBody = document.getElementById('drawer-body');
-  
-  drawerBody.innerHTML = '<div style="text-align: center; padding: 40px; color: var(--ink-soft);">Fetching student attendance records...</div>';
+
+  drawerBody.replaceChildren(
+    el('div', {
+      style: 'text-align: center; padding: 40px; color: var(--ink-soft);',
+      text: 'Fetching student attendance records...'
+    })
+  );
   backdrop.style.display = 'block';
   setTimeout(() => drawer.style.right = '0', 10);
 
   const reportPattern = "{% url 'api_student_attendance_report' 0 0 %}";
-  const fetchUrl = reportPattern.replace('0/0', `${studentId}/${courseId}`);
+  const fetchUrl = reportPattern.replace('0/0', `${encodeURIComponent(String(studentId))}/${encodeURIComponent(String(courseId))}`);
 
   fetch(fetchUrl)
     .then(r => {
@@ -342,138 +419,204 @@ function openReportDrawer(studentId, courseId) {
       return r.json();
     })
     .then(data => {
-      document.getElementById('drawer-student-name').textContent = data.student.full_name + ' (' + data.student.roll_number + ')';
+      const payload = (data && typeof data === 'object') ? data : {};
+      const student = (payload.student && typeof payload.student === 'object') ? payload.student : {};
+      const course = (payload.course && typeof payload.course === 'object') ? payload.course : {};
+      const attendance = (payload.attendance && typeof payload.attendance === 'object') ? payload.attendance : {};
+      const lateness = (payload.lateness && typeof payload.lateness === 'object') ? payload.lateness : {};
+      const requests = (payload.requests && typeof payload.requests === 'object') ? payload.requests : {};
+      const historyList = Array.isArray(payload.history) ? payload.history : [];
+      const reqHistoryList = Array.isArray(requests.history) ? requests.history : [];
+      const currentMonth = safeStr(payload.current_month, 'Current Month');
 
-      const historyRows = data.history.map(h => `
-        <tr style="border-bottom: 1px solid #EAE5D6;">
-          <td style="padding: 6px 8px; font-family: var(--font-mono); font-size: 0.78rem;">${h.date}</td>
-          <td style="padding: 6px 8px; font-size: 0.8rem;">${h.session}</td>
-          <td style="padding: 6px 8px; text-align: right;">
-            <span class="stamp ${h.status_code === 'P' ? 'stamp-present' : (h.status_code === 'L' ? 'stamp-late' : 'stamp-absent')}" style="font-size: 0.72rem; padding: 1px 6px;">
-              ${h.status}
-            </span>
-          </td>
-        </tr>
-      `).join('');
+      document.getElementById('drawer-student-name').textContent =
+        `${safeStr(student.full_name, 'Student')} (${safeStr(student.roll_number, '—')})`;
 
-      const reqRows = data.requests.history.map(r => `
-        <div style="background: #FFF; border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px; margin-bottom: 8px; font-size: 0.82rem;">
-          <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
-            <strong>${r.date} · ${r.session}</strong>
-            <span class="stamp ${r.status === 'APPROVED' ? 'stamp-present' : (r.status === 'REJECTED' ? 'stamp-absent' : (r.status === 'CANCELLED' ? '' : 'stamp-late'))}" style="font-size: 0.7rem; padding: 1px 5px; ${r.status === 'CANCELLED' ? 'background:#EAE5D6; color:var(--ink-soft);' : ''}">${r.status}</span>
-          </div>
-          <div style="color: var(--ink-soft); margin-bottom: 4px;">
-            Requested: <strong>${r.requested_status}</strong> (Was: ${r.original_status})
-          </div>
-          <div style="font-style: italic; color: var(--ink); margin-bottom: 4px;">&ldquo;${r.reason}&rdquo;</div>
-          ${r.rejection_reason ? `<div style="color: #9B1C1C; font-size: 0.76rem;">Feedback: ${r.rejection_reason}</div>` : ''}
-        </div>
-      `).join('');
+      // 1. Course Standing and Overall Standing
+      const standingCard = el('div', {
+        style: 'background: #FFF; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; margin-bottom: 16px;'
+      }, [
+        el('div', { style: 'display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px;' }, [
+          el('span', {
+            style: 'font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; color: var(--navy); text-transform: uppercase;',
+            text: `Standing · ${safeStr(course.code)}`
+          }),
+          el('span', { style: 'font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink-soft);' }, [
+            'Overall: ',
+            el('strong', { text: safeStr(attendance.overall_percent, '0.0%') }),
+            ' across courses'
+          ])
+        ]),
+        el('div', { style: 'display: flex; justify-content: space-between; align-items: baseline; margin: 6px 0;' }, [
+          el('span', {
+            style: 'font-size: 2.2rem; font-family: var(--font-display); font-weight: 700; color: var(--navy);',
+            text: safeStr(attendance.percent, '0.0%')
+          }),
+          el('span', {
+            style: 'font-family: var(--font-mono); font-size: 0.85rem; color: var(--ink-soft);',
+            text: `${safeNum(attendance.attended, 0)} / ${safeNum(attendance.held, 0)} sessions`
+          })
+        ]),
+        el('div', { style: 'display: flex; gap: 8px; font-size: 0.82rem; margin-top: 6px;' }, [
+          el('span', { className: 'stamp stamp-present', style: 'font-size: 0.72rem;', text: `${safeNum(attendance.present, 0)} Present` }),
+          el('span', { className: 'stamp stamp-late', style: 'font-size: 0.72rem;', text: `${safeNum(attendance.late, 0)} Late` }),
+          el('span', { className: 'stamp stamp-absent', style: 'font-size: 0.72rem;', text: `${safeNum(attendance.absent, 0)} Absent` })
+        ]),
+        el('p', {
+          style: 'margin: 10px 0 0 0; font-size: 0.78rem; color: var(--ink-soft); line-height: 1.4;',
+          text: safeStr(attendance.explanation, '')
+        })
+      ]);
 
-      const actualLateMonthSessionsList = (data.lateness.actual_late_month_sessions && data.lateness.actual_late_month_sessions.length > 0)
-        ? data.lateness.actual_late_month_sessions.map(s => `<span style="display:inline-block; background:#FAF3E3; border:1px solid #EADBBA; border-radius:3px; padding:2px 7px; margin:2px; font-family:var(--font-mono); font-size:0.75rem; color:#8C6214;">${s.date} (${s.session})</span>`).join('')
-        : '<span style="color:var(--ink-soft); font-size:0.78rem;">None recorded this month</span>';
+      // 2. Recorded Lateness Analysis
+      const latenessCard = el('div', {
+        style: 'background: #FFF; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; margin-bottom: 16px;'
+      }, [
+        el('div', { style: 'display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;' }, [
+          el('h4', { style: 'margin: 0; font-size: 0.92rem; font-weight: 700; color: var(--navy);', text: 'Recorded Lateness Analysis' }),
+          el('span', { style: 'font-family: var(--font-mono); font-size: 0.72rem; color: var(--gold); font-weight: 600;', text: currentMonth })
+        ]),
+        el('div', { style: 'display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px;' }, [
+          buildStatTile('Lates This Month', lateness.actual_late_month_count, `Recorded in ${currentMonth}`, 'var(--late)'),
+          buildStatTile('Lates All-Time', lateness.actual_late_all_time_count, 'Across all sessions', 'var(--navy)')
+        ]),
+        el('div', { style: 'margin-bottom: 10px;' }, [
+          el('span', {
+            style: 'font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; color: var(--navy); text-transform: uppercase; display: block; margin-bottom: 4px;',
+            text: `Late Sessions in ${currentMonth}:`
+          }),
+          buildSessionPills(
+            lateness.actual_late_month_sessions,
+            'display:inline-block; background:#FAF3E3; border:1px solid #EADBBA; border-radius:3px; padding:2px 7px; margin:2px; font-family:var(--font-mono); font-size:0.75rem; color:#8C6214;',
+            'None recorded this month'
+          )
+        ]),
+        el('div', {
+          style: 'padding-top: 10px; border-top: 1px solid var(--rule); font-size: 0.76rem; color: var(--ink-soft); font-family: var(--font-mono); display: flex; flex-direction: column; gap: 3px;'
+        }, [
+          el('div', {}, [
+            `Requests specifically asking for "Late" (${currentMonth}): `,
+            el('strong', { text: safeNum(lateness.late_requested_this_month, 0) })
+          ]),
+          el('div', {}, [
+            'Requests specifically asking for "Late" (All-Time): ',
+            el('strong', { text: safeNum(lateness.late_requested_all_time, 0) })
+          ])
+        ])
+      ]);
 
-      const actualLateAllSessionsList = (data.lateness.actual_late_all_time_sessions && data.lateness.actual_late_all_time_sessions.length > 0)
-        ? data.lateness.actual_late_all_time_sessions.map(s => `<span style="display:inline-block; background:#FAF8F3; border:1px solid var(--rule); border-radius:3px; padding:2px 7px; margin:2px; font-family:var(--font-mono); font-size:0.75rem; color:var(--ink);">${s.date} (${s.session})</span>`).join('')
-        : '<span style="color:var(--ink-soft); font-size:0.78rem;">None recorded all time</span>';
+      // 3. Correction Requests Summary & History
+      const reqCards = reqHistoryList.length > 0
+        ? reqHistoryList.map(r => {
+            const item = (r && typeof r === 'object') ? r : {};
+            const statusUpper = safeStr(item.status, '').toUpperCase();
+            const stampClass = statusUpper === 'APPROVED' ? 'stamp-present'
+              : (statusUpper === 'REJECTED' ? 'stamp-absent'
+              : (statusUpper === 'CANCELLED' ? '' : 'stamp-late'));
+            const extraStyle = statusUpper === 'CANCELLED'
+              ? 'font-size: 0.7rem; padding: 1px 5px; background:#EAE5D6; color:var(--ink-soft);'
+              : 'font-size: 0.7rem; padding: 1px 5px;';
 
-      drawerBody.innerHTML = `
-        <!-- Course Standing and Overall Standing -->
-        <div style="background: #FFF; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; margin-bottom: 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px;">
-            <span style="font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; color: var(--navy); text-transform: uppercase;">Standing · ${data.course.code}</span>
-            <span style="font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink-soft);">Overall: <strong>${data.attendance.overall_percent}</strong> across courses</span>
-          </div>
-          <div style="display: flex; justify-content: space-between; align-items: baseline; margin: 6px 0;">
-            <span style="font-size: 2.2rem; font-family: var(--font-display); font-weight: 700; color: var(--navy);">${data.attendance.percent}</span>
-            <span style="font-family: var(--font-mono); font-size: 0.85rem; color: var(--ink-soft);">${data.attendance.attended} / ${data.attendance.held} sessions</span>
-          </div>
-          <div style="display: flex; gap: 8px; font-size: 0.82rem; margin-top: 6px;">
-            <span class="stamp stamp-present" style="font-size: 0.72rem;">${data.attendance.present} Present</span>
-            <span class="stamp stamp-late" style="font-size: 0.72rem;">${data.attendance.late} Late</span>
-            <span class="stamp stamp-absent" style="font-size: 0.72rem;">${data.attendance.absent} Absent</span>
-          </div>
-          <p style="margin: 10px 0 0 0; font-size: 0.78rem; color: var(--ink-soft); line-height: 1.4;">
-            ${data.attendance.explanation}
-          </p>
-        </div>
+            const cardChildren = [
+              el('div', { style: 'display: flex; justify-content: space-between; margin-bottom: 4px;' }, [
+                el('strong', { text: `${safeStr(item.date)} · ${safeStr(item.session)}` }),
+                el('span', { className: `stamp ${stampClass}`.trim(), style: extraStyle, text: statusUpper || 'UNKNOWN' })
+              ]),
+              el('div', { style: 'color: var(--ink-soft); margin-bottom: 4px;' }, [
+                'Requested: ',
+                el('strong', { text: safeStr(item.requested_status) }),
+                ` (Was: ${safeStr(item.original_status, 'Missing')})`
+              ]),
+              el('div', {
+                style: 'font-style: italic; color: var(--ink); margin-bottom: 4px; word-break: break-word;',
+                text: `“${safeStr(item.reason, '')}”`
+              })
+            ];
 
-        <!-- Recorded Lateness Analysis -->
-        <div style="background: #FFF; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; margin-bottom: 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-            <h4 style="margin: 0; font-size: 0.92rem; font-weight: 700; color: var(--navy);">Recorded Lateness Analysis</h4>
-            <span style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--gold); font-weight: 600;">${data.current_month}</span>
-          </div>
+            if (item.rejection_reason) {
+              cardChildren.push(
+                el('div', {
+                  style: 'color: #9B1C1C; font-size: 0.76rem; word-break: break-word;',
+                  text: `Feedback: ${safeStr(item.rejection_reason, '')}`
+                })
+              );
+            }
 
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px;">
-            <div style="background: #FAF8F3; border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px;">
-              <span style="font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; color: var(--ink-soft); display: block;">Lates This Month</span>
-              <div style="font-size: 1.35rem; font-weight: 700; color: var(--late); margin: 2px 0;">${data.lateness.actual_late_month_count}</div>
-              <span style="font-size: 0.72rem; color: var(--ink-soft);">Recorded in ${data.current_month}</span>
-            </div>
-            <div style="background: #FAF8F3; border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px;">
-              <span style="font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; color: var(--ink-soft); display: block;">Lates All-Time</span>
-              <div style="font-size: 1.35rem; font-weight: 700; color: var(--navy); margin: 2px 0;">${data.lateness.actual_late_all_time_count}</div>
-              <span style="font-size: 0.72rem; color: var(--ink-soft);">Across all sessions</span>
-            </div>
-          </div>
+            return el('div', {
+              style: 'background: #FFF; border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px; margin-bottom: 8px; font-size: 0.82rem;'
+            }, cardChildren);
+          })
+        : [
+            el('div', {
+              style: 'background:#FAF8F3; padding:12px; border:1px solid var(--rule); border-radius:4px; text-align:center; font-size:0.8rem; color:var(--ink-soft);',
+              text: 'No prior correction requests in this course.'
+            })
+          ];
 
-          <div style="margin-bottom: 10px;">
-            <span style="font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; color: var(--navy); text-transform: uppercase; display: block; margin-bottom: 4px;">
-              Late Sessions in ${data.current_month}:
-            </span>
-            <div>${actualLateMonthSessionsList}</div>
-          </div>
+      const requestsCard = el('div', {
+        style: 'background: #FFF; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; margin-bottom: 16px;'
+      }, [
+        el('div', { style: 'display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px;' }, [
+          el('h4', { style: 'margin: 0; font-size: 0.92rem; font-weight: 700; color: var(--navy);', text: 'Correction Requests History' }),
+          el('span', { style: 'font-family: var(--font-mono); font-size: 0.74rem; color: var(--ink-soft);' }, [
+            'Total: ',
+            el('strong', { text: safeNum(requests.total_all_time, 0) }),
+            ` (${safeNum(requests.total_this_month, 0)} in ${currentMonth})`
+          ])
+        ]),
+        el('div', { style: 'display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center; margin-bottom: 12px;' }, [
+          buildCountTile(requests.approved, 'Approved', '#EDF7EE', '#C2D5C8', 'var(--present)'),
+          buildCountTile(requests.rejected, 'Rejected', '#FDE8E8', '#F8B4B4', 'var(--absent)'),
+          buildCountTile(requests.pending, 'Pending', '#FAF3E3', '#EADBBA', 'var(--gold)'),
+          buildCountTile(requests.cancelled, 'Cancelled', '#FAF8F3', 'var(--rule)', 'var(--ink-soft)')
+        ]),
+        ...reqCards
+      ]);
 
-          <div style="padding-top: 10px; border-top: 1px solid var(--rule); font-size: 0.76rem; color: var(--ink-soft); font-family: var(--font-mono); display: flex; flex-direction: column; gap: 3px;">
-            <div>Requests specifically asking for "Late" (${data.current_month}): <strong>${data.lateness.late_requested_this_month}</strong></div>
-            <div>Requests specifically asking for "Late" (All-Time): <strong>${data.lateness.late_requested_all_time}</strong></div>
-          </div>
-        </div>
+      // 4. Recent Class Attendance Table
+      const tableRows = historyList.length > 0
+        ? historyList.map(h => {
+            const item = (h && typeof h === 'object') ? h : {};
+            const code = safeStr(item.status_code, '');
+            const statusClass = code === 'P' ? 'stamp-present' : (code === 'L' ? 'stamp-late' : 'stamp-absent');
+            return el('tr', { style: 'border-bottom: 1px solid #EAE5D6;' }, [
+              el('td', { style: 'padding: 6px 8px; font-family: var(--font-mono); font-size: 0.78rem;', text: safeStr(item.date) }),
+              el('td', { style: 'padding: 6px 8px; font-size: 0.8rem;', text: safeStr(item.session) }),
+              el('td', { style: 'padding: 6px 8px; text-align: right;' }, [
+                el('span', {
+                  className: `stamp ${statusClass}`,
+                  style: 'font-size: 0.72rem; padding: 1px 6px;',
+                  text: safeStr(item.status, 'Unknown')
+                })
+              ])
+            ]);
+          })
+        : [
+            el('tr', {}, [
+              el('td', {
+                style: 'padding:14px; text-align:center; color:var(--ink-soft);',
+                text: 'No attendance history'
+              })
+            ])
+          ];
 
-        <!-- Correction Requests Summary -->
-        <div style="background: #FFF; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; margin-bottom: 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px;">
-            <h4 style="margin: 0; font-size: 0.92rem; font-weight: 700; color: var(--navy);">Correction Requests History</h4>
-            <span style="font-family: var(--font-mono); font-size: 0.74rem; color: var(--ink-soft);">
-              Total: <strong>${data.requests.total_all_time}</strong> (${data.requests.total_this_month} in ${data.current_month})
-            </span>
-          </div>
-          <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center; margin-bottom: 12px;">
-            <div style="background: #EDF7EE; border: 1px solid #C2D5C8; border-radius: 4px; padding: 6px 2px;">
-              <div style="font-size: 1.1rem; font-weight: 700; color: var(--present);">${data.requests.approved}</div>
-              <span style="font-family: var(--font-mono); font-size: 0.65rem; color: var(--present); text-transform: uppercase;">Approved</span>
-            </div>
-            <div style="background: #FDE8E8; border: 1px solid #F8B4B4; border-radius: 4px; padding: 6px 2px;">
-              <div style="font-size: 1.1rem; font-weight: 700; color: var(--absent);">${data.requests.rejected}</div>
-              <span style="font-family: var(--font-mono); font-size: 0.65rem; color: var(--absent); text-transform: uppercase;">Rejected</span>
-            </div>
-            <div style="background: #FAF3E3; border: 1px solid #EADBBA; border-radius: 4px; padding: 6px 2px;">
-              <div style="font-size: 1.1rem; font-weight: 700; color: var(--gold);">${data.requests.pending}</div>
-              <span style="font-family: var(--font-mono); font-size: 0.65rem; color: var(--gold); text-transform: uppercase;">Pending</span>
-            </div>
-            <div style="background: #FAF8F3; border: 1px solid var(--rule); border-radius: 4px; padding: 6px 2px;">
-              <div style="font-size: 1.1rem; font-weight: 700; color: var(--ink-soft);">${data.requests.cancelled}</div>
-              <span style="font-family: var(--font-mono); font-size: 0.65rem; color: var(--ink-soft); text-transform: uppercase;">Cancelled</span>
-            </div>
-          </div>
-          ${reqRows || '<div style="background:#FAF8F3; padding:12px; border:1px solid var(--rule); border-radius:4px; text-align:center; font-size:0.8rem; color:var(--ink-soft);">No prior correction requests in this course.</div>'}
-        </div>
+      const historyCard = el('div', { style: 'margin-bottom: 10px;' }, [
+        el('h4', { style: 'margin: 0 0 8px 0; font-size: 0.92rem; font-weight: 700; color: var(--navy);', text: 'Recent Class Attendance' }),
+        el('div', { style: 'background: #FFF; border: 1px solid var(--rule); border-radius: 4px; overflow: hidden;' }, [
+          el('table', { style: 'width: 100%; border-collapse: collapse;' }, tableRows)
+        ])
+      ]);
 
-        <!-- Recent Class Attendance -->
-        <div style="margin-bottom: 10px;">
-          <h4 style="margin: 0 0 8px 0; font-size: 0.92rem; font-weight: 700; color: var(--navy);">Recent Class Attendance</h4>
-          <div style="background: #FFF; border: 1px solid var(--rule); border-radius: 4px; overflow: hidden;">
-            <table style="width: 100%; border-collapse: collapse;">
-              ${historyRows || '<tr><td style="padding:14px; text-align:center; color:var(--ink-soft);">No attendance history</td></tr>'}
-            </table>
-          </div>
-        </div>
-      `;
+      drawerBody.replaceChildren(standingCard, latenessCard, requestsCard, historyCard);
     })
     .catch(err => {
-      drawerBody.innerHTML = `<div style="padding: 24px; color: #9B1C1C; text-align: center;">Error loading student report: ${err.message}</div>`;
+      const msg = (err && err.message) ? err.message : 'Unable to load report.';
+      drawerBody.replaceChildren(
+        el('div', {
+          style: 'padding: 24px; color: #9B1C1C; text-align: center;',
+          text: `Error loading student report: ${msg}`
+        })
+      );
     });
 }
 

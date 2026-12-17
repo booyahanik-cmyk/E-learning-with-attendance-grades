@@ -15,6 +15,7 @@ from django.shortcuts import redirect, render, get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from . import stats
@@ -80,12 +81,14 @@ def student_home(request):
     records = request.user.attendance_records.select_related('course', 'session')
     enrolled_courses = request.user.courses.all().select_related('faculty')
 
+    today_kolkata = timezone.localdate(timezone=ZoneInfo('Asia/Kolkata'))
+
     # Detect published sessions for which attendance was not marked for this student
     recorded_session_ids = set(records.values_list('session_id', flat=True))
     missing_sessions = ClassSession.objects.filter(
         course__in=enrolled_courses,
         is_published=True,
-        date__lte=timezone.localdate()
+        date__lte=today_kolkata
     ).exclude(
         id__in=recorded_session_ids
     ).select_related('course', 'course__faculty').order_by('-date', 'session_identifier')[:10]
@@ -109,7 +112,7 @@ def student_home(request):
         'notifications': notifications,
         'shortfall': stats.SHORTFALL,
         'active_tab': 'attendance',
-        'today': timezone.localdate(),
+        'today': today_kolkata,
     })
 
 
@@ -152,8 +155,8 @@ def pick_date(request, raw):
     return day
 
 
-def pick_session(course, day, raw_session_id=None):
-    """Select an existing class session or create default Session 1."""
+def pick_session(course, day, raw_session_id=None, create_if_missing=False):
+    """Select an existing class session, or optionally create default Session 1 on POST save."""
     if not course:
         return None, []
     sessions = list(course.sessions.filter(date=day).order_by('session_identifier'))
@@ -163,18 +166,19 @@ def pick_session(course, day, raw_session_id=None):
                 return s, sessions
     if sessions:
         return sessions[0], sessions
-    # Create default session
-    session = ClassSession.objects.create(
+    if not create_if_missing:
+        return None, []
+    session, _ = ClassSession.objects.get_or_create(
         course=course,
         date=day,
         session_identifier='Session 1',
-        is_published=True
+        defaults={'is_published': True}
     )
     return session, [session]
 
 
 def save_register(request, course, session, loaded_at=None):
-    """Upsert one Attendance row per marked student for this session."""
+    """Upsert one Attendance row per marked student for this session and audit status edits."""
     allowed = set(Attendance.Status.values)
     saved, unmarked, skipped_protected = 0, [], []
     with transaction.atomic():
@@ -184,7 +188,9 @@ def save_register(request, course, session, loaded_at=None):
                 unmarked.append(student.roll_number or student.username)
                 continue
 
-            existing = Attendance.objects.filter(student=student, session=session).first()
+            existing = Attendance.objects.select_for_update().filter(
+                student=student, session=session
+            ).first()
             if existing and loaded_at:
                 # Protect against stale register overwrite if student has newer approved correction
                 has_recent_correction = AttendanceCorrectionRequest.objects.filter(
@@ -197,7 +203,8 @@ def save_register(request, course, session, loaded_at=None):
                     skipped_protected.append(student.roll_number or student.username)
                     continue
 
-            Attendance.objects.update_or_create(
+            prev_status = existing.status if existing else None
+            att_record, created = Attendance.objects.update_or_create(
                 student=student, session=session,
                 defaults={
                     'course': course,
@@ -206,6 +213,18 @@ def save_register(request, course, session, loaded_at=None):
                     'marked_by': request.user
                 },
             )
+            if not created and prev_status != status:
+                AttendanceAuditLog.objects.create(
+                    attendance=att_record,
+                    student=student,
+                    session=session,
+                    course=course,
+                    previous_status=prev_status,
+                    new_status=status,
+                    changed_by=request.user,
+                    decision_reason="Updated via attendance register.",
+                    access_method='session',
+                )
             saved += 1
     return saved, unmarked, skipped_protected
 
@@ -219,6 +238,9 @@ def attendance_register(request):
 
     # Support adding a new session identifier on that date (e.g. Session 2)
     if request.method == 'POST' and request.POST.get('action') == 'add_session' and course:
+        if day > timezone.localdate():
+            messages.error(request, 'A session cannot be added for a future date.')
+            return redirect(f"{reverse('attendance_register')}?course={course.pk}&date={timezone.localdate().isoformat()}")
         new_name = request.POST.get('new_session_identifier', '').strip()
         if new_name:
             session, _ = ClassSession.objects.get_or_create(
@@ -229,10 +251,6 @@ def attendance_register(request):
             )
             messages.success(request, f'Created session "{new_name}" for {course.code} on {day}.')
             return redirect(f"{reverse('attendance_register')}?course={course.pk}&date={day.isoformat()}&session={session.pk}")
-
-    session, sessions_on_date = pick_session(
-        course, day, request.POST.get('session') or request.GET.get('session')
-    )
 
     if request.method == 'POST' and request.POST.get('action') != 'add_session':
         loaded_at = None
@@ -247,6 +265,12 @@ def attendance_register(request):
         elif not course.students.exists():
             messages.error(request, 'No students are enrolled in {} yet.'.format(course.code))
         else:
+            session, sessions_on_date = pick_session(
+                course,
+                day,
+                request.POST.get('session') or request.GET.get('session'),
+                create_if_missing=True,
+            )
             saved, unmarked, skipped = save_register(request, course, session, loaded_at=loaded_at)
             sess_label = session.session_identifier if session else 'Session 1'
             if saved:
@@ -266,9 +290,14 @@ def attendance_register(request):
                 redirect_url += f"&session={session.pk}"
             return redirect(redirect_url)
 
+    session, sessions_on_date = pick_session(
+        course, day, request.POST.get('session') or request.GET.get('session'), create_if_missing=False
+    )
+
     rows, marks = [], {}
-    if course is not None and session is not None:
-        marks = dict(session.attendance_records.values_list('student_id', 'status'))
+    if course is not None:
+        if session is not None:
+            marks = dict(session.attendance_records.values_list('student_id', 'status'))
         rows = stats.by_student(course)
         for row in rows:
             row['mark'] = marks.get(row['student'].pk)
@@ -384,7 +413,13 @@ def request_correction(request):
         messages.error(request, "Requested status must be Present or Late.")
         return redirect('student_home')
 
-    session = get_object_or_404(ClassSession, pk=session_id)
+    try:
+        session_pk = int(session_id)
+    except (TypeError, ValueError):
+        messages.error(request, "Invalid class session selected.")
+        return redirect('student_home')
+
+    session = get_object_or_404(ClassSession, pk=session_pk)
     course = session.course
 
     # Student must be enrolled
@@ -397,9 +432,12 @@ def request_correction(request):
         return redirect('student_home')
 
     # Strictly allow requests for today's classes only (Asia/Kolkata timezone)
-    today_kolkata = timezone.localdate()
+    today_kolkata = timezone.localdate(timezone=ZoneInfo('Asia/Kolkata'))
     if session.date != today_kolkata:
-        messages.error(request, "Attendance corrections can be requested only for today's classes.")
+        messages.error(
+            request,
+            "Attendance corrections must be reported on the same day (today's classes only)."
+        )
         return redirect('student_home')
 
     # Rate limiting: max 5 requests per hour per student
@@ -418,6 +456,13 @@ def request_correction(request):
 
         current_record = Attendance.objects.filter(student=request.user, session=session).first()
         orig_status = current_record.status if current_record else None
+
+        if orig_status == requested_status:
+            messages.info(
+                request,
+                f"Your attendance for this session is already recorded as {current_record.get_status_display()}."
+            )
+            return redirect('student_home')
 
         req = AttendanceCorrectionRequest.objects.create(
             student=request.user,
@@ -623,16 +668,30 @@ def _verify_review_permission(request, req):
     if request.user.is_authenticated:
         if request.user == req.teacher or request.user.role == User.Role.ADMIN or request.user.is_superuser:
             return True, 'session'
-    
-    # Check restricted email access session
-    restricted_batch_id = request.session.get('restricted_batch_id')
-    if restricted_batch_id and req.batch and str(req.batch.batch_id) == str(restricted_batch_id):
-        valid, reason = req.batch.is_valid_for_access()
-        if valid:
-            return True, 'email_token'
-        return False, reason
+
+    # Check restricted email access session only if passwordless review is allowed by policy
+    if not getattr(settings, 'REQUIRE_AUTHENTICATED_REVIEW', False):
+        restricted_batch_id = request.session.get('restricted_batch_id')
+        if restricted_batch_id and req.batch and str(req.batch.batch_id) == str(restricted_batch_id):
+            valid, reason = req.batch.is_valid_for_access()
+            if valid:
+                return True, 'email_token'
+            return False, reason
 
     return False, "Unauthorized: decision requires an authenticated instructor session or valid email token."
+
+
+def _safe_review_redirect_target(request, req, access_method):
+    raw_next = (request.POST.get('next') or '').strip()
+    if raw_next and url_has_allowed_host_and_scheme(
+        raw_next,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return raw_next
+    if access_method == 'email_token' and req.batch:
+        return f"{reverse('review_corrections')}?batch={req.batch.batch_id}"
+    return reverse('faculty_corrections')
 
 
 @require_POST
@@ -646,9 +705,7 @@ def approve_correction_request(request, request_id):
     if not authorized:
         raise PermissionDenied(method_or_err)
 
-    redirect_target = request.POST.get('next') or reverse('review_corrections')
-    if req.batch:
-        redirect_target = f"{reverse('review_corrections')}?batch={req.batch.batch_id}"
+    redirect_target = _safe_review_redirect_target(request, req, method_or_err)
 
     with transaction.atomic():
         # Lock request row
@@ -670,8 +727,10 @@ def approve_correction_request(request, request_id):
         att_record = Attendance.objects.select_for_update().filter(student=student, session=session).first()
         prev_status = att_record.status if att_record else None
 
-        # Determine responsible teacher user
-        actor = request.user if request.user.is_authenticated else locked_req.teacher
+        # Determine responsible teacher user (email-token reviews always attribute to the course teacher)
+        actor = locked_req.teacher if method_or_err == 'email_token' else (
+            request.user if request.user.is_authenticated else locked_req.teacher
+        )
 
         # Update exact student/session attendance row
         if att_record:
@@ -746,9 +805,7 @@ def reject_correction_request(request, request_id):
         raise PermissionDenied(method_or_err)
 
     rejection_reason = request.POST.get('rejection_reason', '').strip()
-    redirect_target = request.POST.get('next') or reverse('review_corrections')
-    if req.batch:
-        redirect_target = f"{reverse('review_corrections')}?batch={req.batch.batch_id}"
+    redirect_target = _safe_review_redirect_target(request, req, method_or_err)
 
     if not rejection_reason:
         messages.error(request, "A reason explaining the rejection is required.")
@@ -760,7 +817,9 @@ def reject_correction_request(request, request_id):
             messages.info(request, f"This request was already decided ({locked_req.get_status_display()}).")
             return redirect(redirect_target)
 
-        actor = request.user if request.user.is_authenticated else locked_req.teacher
+        actor = locked_req.teacher if method_or_err == 'email_token' else (
+            request.user if request.user.is_authenticated else locked_req.teacher
+        )
 
         locked_req.status = AttendanceCorrectionRequest.Status.REJECTED
         locked_req.rejection_reason = rejection_reason

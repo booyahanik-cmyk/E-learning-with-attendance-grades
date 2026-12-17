@@ -72,7 +72,7 @@
         <span style="font-family: var(--font-mono); font-weight: 700; color: var(--gold); font-size: 1.05rem; border: 1.5px solid var(--gold); padding: 2px 8px; border-radius: 4px;">CORRECTIONS</span>
         <div>
           <strong style="color: var(--ink); font-size: 0.95rem;">Attendance Corrections &amp; Review Tracking</strong>
-          <div style="color: var(--ink-soft); font-size: 0.84rem;">Notice an incorrect mark or missing session? Attendance corrections can be requested only for today's classes.</div>
+          <div style="color: var(--ink-soft); font-size: 0.84rem;">Notice an incorrect mark or missing session? Attendance corrections must be reported on the same day (today's classes only).</div>
         </div>
       </div>
       <a href="{% url 'my_correction_requests' %}" class="btn btn-sm btn-ghost" style="text-decoration: none; padding: 6px 12px; font-size: 0.82rem;">My Requests History &rarr;</a>
@@ -117,7 +117,7 @@
                       Request entry
                     </button>
                   {% else %}
-                    <span class="meta" style="font-size: 0.75rem; color: var(--ink-soft);" title="Correction requests are permitted only on the day of the class session">Window closed</span>
+                    <span class="meta" style="font-size: 0.75rem; color: var(--ink-soft);" title="Attendance corrections must be reported on the same day">Window closed</span>
                   {% endif %}
                 </td>
               </tr>
@@ -270,7 +270,7 @@
         </div>
 
         <p style="margin: 0; font-size: 0.78rem; color: var(--ink-soft); line-height: 1.4;">
-          <strong>Request Window Policy:</strong> Attendance corrections can be requested only for today's classes. A notification email will be batched and delivered to your instructor.
+          <strong>Same-Day Request Policy:</strong> Attendance corrections must be reported on the same day (today's classes only). A notification email will be batched and delivered to your instructor.
         </p>
       </div>
 
